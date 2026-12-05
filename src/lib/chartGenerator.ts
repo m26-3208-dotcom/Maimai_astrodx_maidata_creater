@@ -224,12 +224,37 @@ function isNearAny(t: number, targets: number[], tol = 0.25): boolean {
   return targets.some((target) => Math.abs(t - target) <= tol);
 }
 
+function isStrongBeatStep(step: number, division: number): boolean {
+  const halfMeasure = Math.max(1, Math.floor(division / 2));
+  return step >= 0 && step % halfMeasure === 0;
+}
+
+function pickFlowTouch(
+  btn: number,
+  nextBtn: number,
+  variantIdx: number,
+  inHighlight = false,
+  pairWithTap = false
+): string {
+  if (inHighlight && variantIdx % 3 === 0) {
+    return variantIdx % 2 === 0 ? 'Cf' : 'C';
+  }
+  if (pairWithTap) {
+    const opp = oppositeButton(btn);
+    const zones = [`A${opp}`, `B${opp}`, `D${opp}`, `E${opp}`];
+    return zones[variantIdx % zones.length];
+  }
+  const zones = [`B${btn}`, `A${nextBtn}`, `D${nextBtn}`, `E${btn}`];
+  return zones[variantIdx % zones.length];
+}
+
 function composeVariedSlide(
   startBtn: number,
   variantIdx: number,
   durationTag: string,
   allowAdvancedShapes = true,
-  allowStarSplit = false
+  allowStarSplit = false,
+  inHighlight = false
 ): { token: string; nextBtn: number } {
   const cw = variantIdx % 2 === 0;
   const stepDir = cw ? 1 : -1;
@@ -253,9 +278,15 @@ function composeVariedSlide(
     return { token: `${startBtn}v${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
   }
 
-  if (allowStarSplit && variantIdx % 5 === 0) {
+  if (allowStarSplit && (inHighlight ? variantIdx % 4 === 0 : variantIdx % 6 === 0)) {
     const endA = stepRingButton(startBtn, 4);
     const endB = stepRingButton(startBtn, 2 * stepDir);
+    if (inHighlight && variantIdx % 8 === 0) {
+      return {
+        token: `${startBtn}p${endA}${durationTag}*q${endA}${durationTag}`,
+        nextBtn: stepRingButton(endA, stepDir),
+      };
+    }
     const arc = cw ? '>' : '<';
     return {
       token: `${startBtn}-${endA}${durationTag}*${arc}${endB}${durationTag}`,
@@ -269,44 +300,66 @@ function composeVariedSlide(
     return { token: `${startBtn}-${midBtn}>${endBtn}[4:2]`, nextBtn: stepRingButton(endBtn, stepDir) };
   }
 
-  const shapeCycle = variantIdx % 9;
-  if (shapeCycle === 0) {
-    const endBtn = stepRingButton(startBtn, 4);
-    return { token: `${startBtn}s${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, 1) };
-  }
-  if (shapeCycle === 1) {
-    const endBtn = stepRingButton(startBtn, 4);
-    return { token: `${startBtn}z${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, -1) };
-  }
-  if (shapeCycle === 2) {
-    const endBtn = stepRingButton(startBtn, 3 * stepDir);
-    return { token: `${startBtn}p${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
-  }
-  if (shapeCycle === 3) {
+  if (inHighlight) {
+    const hlCycle = variantIdx % 6;
+    if (hlCycle === 0) {
+      const endBtn = stepRingButton(startBtn, 4);
+      return { token: `${startBtn}s${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, 1) };
+    }
+    if (hlCycle === 1) {
+      const endBtn = stepRingButton(startBtn, 4);
+      return { token: `${startBtn}z${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, -1) };
+    }
+    if (hlCycle === 2) {
+      const endBtn = stepRingButton(startBtn, 2 * stepDir);
+      return { token: `${startBtn}pp${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, 1) };
+    }
+    if (hlCycle === 3) {
+      const endBtn = stepRingButton(startBtn, 2 * stepDir);
+      return { token: `${startBtn}qq${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, -1) };
+    }
+    if (hlCycle === 4) {
+      const endBtn = stepRingButton(startBtn, 3 * stepDir);
+      return { token: `${startBtn}p${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
+    }
     const endBtn = stepRingButton(startBtn, 3 * stepDir);
     return { token: `${startBtn}q${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
   }
-  if (shapeCycle === 4) {
-    const midBtn = stepRingButton(startBtn, 2 * stepDir);
-    const endBtn = stepRingButton(startBtn, 4);
-    return { token: `${startBtn}V${midBtn}${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
+
+  const shapeCycle = variantIdx % 8;
+  if (shapeCycle === 0) {
+    const endBtn = stepRingButton(startBtn, 3 * stepDir);
+    return { token: `${startBtn}^${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
   }
-  if (shapeCycle === 5) {
+  if (shapeCycle === 1) {
     const endBtn = stepRingButton(startBtn, 4);
     const arc = cw ? '>' : '<';
     return { token: `${startBtn}${arc}${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
   }
-  if (shapeCycle === 6) {
-    const endBtn = stepRingButton(startBtn, 2 * stepDir);
-    return { token: `${startBtn}pp${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, 1) };
+  if (shapeCycle === 2) {
+    const midBtn = stepRingButton(startBtn, 2 * stepDir);
+    const endBtn = stepRingButton(startBtn, 4);
+    return { token: `${startBtn}V${midBtn}${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
   }
-  if (shapeCycle === 7) {
-    const endBtn = stepRingButton(startBtn, 2 * stepDir);
-    return { token: `${startBtn}qq${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, -1) };
+  if (shapeCycle === 3) {
+    const endBtn = stepRingButton(startBtn, 4);
+    return { token: `${startBtn}s${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, 1) };
+  }
+  if (shapeCycle === 4) {
+    const endBtn = stepRingButton(startBtn, 3 * stepDir);
+    return { token: `${startBtn}p${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
+  }
+  if (shapeCycle === 5) {
+    const endBtn = stepRingButton(startBtn, 4);
+    return { token: `${startBtn}z${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, -1) };
+  }
+  if (shapeCycle === 6) {
+    const endBtn = stepRingButton(startBtn, 3 * stepDir);
+    return { token: `${startBtn}q${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
   }
 
-  const endBtn = stepRingButton(startBtn, 3 * stepDir);
-  return { token: `${startBtn}^${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
+  const endBtn = stepRingButton(startBtn, 2 * stepDir);
+  return { token: `${startBtn}v${endBtn}${durationTag}`, nextBtn: stepRingButton(endBtn, stepDir) };
 }
 
 function renderSlots(bpm: number, division: number, totalSteps: number, slots: Map<number, string>): string {
@@ -343,25 +396,40 @@ export function generateChartPackage(
     slideAnchorTimes,
   } = analysis;
 
-  // 1. Basic (Lv.4): Tap + occasional short Hold + max 1 C touch at major transition
+  // 1. Basic (Lv.4): Tap + rare short Hold + rare strong-beat straight Slide + 0-2 C touch max
   const basicDiv = 4;
   const basicTotal = Math.max(4, timeToStep(duration, firstBeatTime, bpm, basicDiv));
   const basicSlots = new Map<number, string>();
   let lastBasic = -2;
+  let lastBasicSlide = -16;
   let btn = 1;
-  const targetTouchStep =
+  const targetTouchSteps =
     inflectionTimes.length > 0
-      ? timeToStep(inflectionTimes[0], firstBeatTime, bpm, basicDiv)
-      : Math.floor(basicTotal / 2);
+      ? inflectionTimes.slice(0, 2).map((t) => timeToStep(t, firstBeatTime, bpm, basicDiv))
+      : [Math.floor(basicTotal / 2)];
   let basicTouchUsed = 0;
+  const maxBasicTouches = duration >= 50 ? 2 : 1;
 
   beatTimes.forEach((t, idx) => {
     if (t < firstBeatTime - 0.05) return;
     const step = timeToStep(t, firstBeatTime, bpm, basicDiv);
     if (step < 0 || step > basicTotal || step - lastBasic < (bpm >= 135 ? 2 : 1)) return;
-    if (basicTouchUsed < 1 && Math.abs(step - targetTouchStep) <= 1) {
+
+    const atTargetTouch = targetTouchSteps.some((ts) => Math.abs(step - ts) <= 1);
+    if (basicTouchUsed < maxBasicTouches && atTargetTouch && isStrongBeatStep(step, basicDiv)) {
       basicSlots.set(step, 'C');
       basicTouchUsed += 1;
+    } else if (
+      idx > 0 &&
+      isStrongBeatStep(step, basicDiv) &&
+      step % 16 === 0 &&
+      step - lastBasicSlide >= 16 &&
+      step + 2 <= basicTotal
+    ) {
+      const opp = oppositeButton(btn);
+      basicSlots.set(step, `${btn}-${opp}[4:2]`);
+      lastBasicSlide = step;
+      btn = stepRingButton(opp, 1);
     } else if (idx > 0 && idx % 10 === 0 && step + 2 <= basicTotal) {
       basicSlots.set(step, `${btn}h[4:1]`);
       btn = stepRingButton(btn, 2);
@@ -372,7 +440,7 @@ export function generateChartPackage(
     lastBasic = step;
   });
 
-  // 2. Advanced (Lv.7): Tap + Hold centered, minimal Touch/Slide at major transitions only
+  // 2. Advanced (Lv.7): Basic Holds & strong-beat Slides + sparse single C Touch hits
   const advDiv = 8;
   const advTotal = Math.max(8, timeToStep(duration, firstBeatTime, bpm, advDiv));
   const advEnergy = new Map<number, number>();
@@ -389,12 +457,10 @@ export function generateChartPackage(
   });
   const advSteps = Array.from(advEnergy.keys()).sort((a, b) => a - b);
   const advSlots = new Map<number, string>();
-  const advTouches = ['C', 'B1', 'D5', 'E3'];
   let lastAdv = -2;
   let lastAdvTouch = -32;
   let lastAdvSlide = -24;
   let advSlideVar = 0;
-  let advTouchVar = 0;
   btn = 1;
 
   advSteps.forEach((step, idx) => {
@@ -402,16 +468,21 @@ export function generateChartPackage(
     if (step - lastAdv === 1 && idx % 3 === 0) return;
     const tSec = stepToTime(step, firstBeatTime, bpm, advDiv);
     const atMajorTrans = isNearAny(tSec, inflectionTimes, 0.35) || (step > 0 && step % 64 === 0);
+    const atHook = isNearAny(tSec, hookAccentTimes, 0.14);
     const atSustained = isNearAny(tSec, sustainedTimes, 0.25);
+    const isStrong = isStrongBeatStep(step, advDiv);
     const energy = advEnergy.get(step) ?? 0;
 
-    if (atMajorTrans && step - lastAdvTouch >= 32) {
-      advSlots.set(step, advTouches[advTouchVar % advTouches.length]);
-      advTouchVar += 1;
+    if ((atMajorTrans || (atHook && isStrong)) && step - lastAdvTouch >= 32) {
+      advSlots.set(step, 'C');
       lastAdvTouch = step;
       btn = stepRingButton(btn, 1);
-    } else if ((atMajorTrans || atSustained || (step > 0 && step % 32 === 0)) && step - lastAdvSlide >= 24) {
-      const { token, nextBtn } = composeVariedSlide(btn, advSlideVar, '[4:1]', false, false);
+    } else if (
+      isStrong &&
+      (atMajorTrans || atSustained || (step > 0 && step % 24 === 0)) &&
+      step - lastAdvSlide >= 16
+    ) {
+      const { token, nextBtn } = composeVariedSlide(btn, advSlideVar, '[4:2]', false, false, false);
       advSlots.set(step, token);
       advSlideVar += 1;
       lastAdvSlide = step;
@@ -429,7 +500,7 @@ export function generateChartPackage(
     lastAdv = step;
   });
 
-  // 3. Expert (Lv.9): 16th-note phrasing, sparse hook Touch, sustained Touch Hold, varied Slides
+  // 3. Expert (Lv.9): Strong-beat varied Slides, flow Touch (A/B/C/D/E), >=2-beat Touch Holds
   const expDiv = 16;
   const expTotal = Math.max(16, timeToStep(duration, firstBeatTime, bpm, expDiv));
   const expEnergy = new Map<number, number>();
@@ -446,7 +517,6 @@ export function generateChartPackage(
   });
   const expSteps = Array.from(expEnergy.keys()).sort((a, b) => a - b);
   const expSlots = new Map<number, string>();
-  const expTouches = ['C', 'D2', 'E5', 'B1', 'Cf', 'D6'];
   let lastExp = -4;
   let lastExpTouch = -24;
   let lastExpSlide = -16;
@@ -459,24 +529,26 @@ export function generateChartPackage(
     const tSec = stepToTime(step, firstBeatTime, bpm, expDiv);
     const inHL = isInHighlight(tSec, highlightWindows);
     const atInf = isNearAny(tSec, inflectionTimes, 0.35);
-    const atHook = isNearAny(tSec, hookAccentTimes, 0.12);
-    const atSustained = isNearAny(tSec, sustainedTimes, 0.2);
-    const atAnchor = isNearAny(tSec, slideAnchorTimes, 0.16);
+    const atHook = isNearAny(tSec, hookAccentTimes, 0.14);
+    const atSustained = isNearAny(tSec, sustainedTimes, 0.22);
+    const atAnchor = isNearAny(tSec, slideAnchorTimes, 0.2);
+    const isStrong = isStrongBeatStep(step, expDiv);
     const energy = expEnergy.get(step) ?? 0;
     const minGap = (inHL || energy > 0.78) && idx % 5 === 0 ? 1 : 2;
     if (step - lastExp < minGap) return;
 
     if ((atSustained || atInf) && step - lastExpTouch >= 32) {
       const opp = oppositeButton(btn);
-      expSlots.set(step, idx % 2 === 0 ? `Ch[4:1]/${opp}` : `B${btn}h[8:2]/${opp}`);
+      expSlots.set(step, idx % 2 === 0 ? `Ch[4:2]/${opp}` : `B${opp}h[4:2]/${btn}`);
       lastExpTouch = step;
       btn = stepRingButton(btn, dir);
-    } else if ((atAnchor || (step > 0 && step % 16 === 0)) && step - lastExpSlide >= 12) {
-      const { token, nextBtn } = composeVariedSlide(btn, expSlideVar, '[8:2]', true, false);
+    } else if (isStrong && (atAnchor || (step > 0 && step % 16 === 0)) && step - lastExpSlide >= 16) {
+      const { token, nextBtn } = composeVariedSlide(btn, expSlideVar, '[8:2]', true, false, inHL);
       const opp = oppositeButton(btn);
       if (inHL && step - lastExpTouch >= 24 && expSlideVar % 3 === 0) {
-        const oppTouch = expSlideVar % 2 === 0 ? `D${opp}` : 'C';
+        const oppTouch = pickFlowTouch(btn, nextBtn, expTouchVar, false, true);
         expSlots.set(step, `${token}/${oppTouch}`);
+        expTouchVar += 1;
         lastExpTouch = step;
       } else if (inHL) {
         expSlots.set(step, `${token}/${opp}`);
@@ -487,11 +559,12 @@ export function generateChartPackage(
       lastExpSlide = step;
       btn = nextBtn;
     } else if (atHook && step - lastExpTouch >= 20) {
-      const tTok = expTouches[expTouchVar % expTouches.length];
+      const nextBtn = stepRingButton(btn, dir);
+      const tTok = pickFlowTouch(btn, nextBtn, expTouchVar, inHL && isStrong, true);
       expSlots.set(step, `${tTok}/${btn}`);
       expTouchVar += 1;
       lastExpTouch = step;
-      btn = stepRingButton(btn, dir);
+      btn = nextBtn;
     } else if (idx % 10 === 0) {
       expSlots.set(step, inHL ? `${btn}xh[8:2]` : `${btn}h[8:2]`);
       btn = stepRingButton(btn, dir);
@@ -507,7 +580,7 @@ export function generateChartPackage(
     lastExp = step;
   });
 
-  // 4. Master (Lv.13): Organic 3D Slide+Touch combos, star splits, sustained Touch Holds, Break/EX
+  // 4. Master (Lv.13): Rotational/curved star Slides on strong beats, >=2-beat Touch Holds, flow Touch + Break/EX
   const masDiv = 16;
   const masTotal = Math.max(16, timeToStep(duration, firstBeatTime, bpm, masDiv));
   const masEnergy = new Map<number, number>();
@@ -527,10 +600,9 @@ export function generateChartPackage(
   });
   const masSteps = Array.from(masEnergy.keys()).sort((a, b) => a - b);
   const masSlots = new Map<number, string>();
-  const masTouches = ['C', 'D2', 'E5', 'B1', 'Cf', 'D7', 'E3'];
   let lastMas = -2;
   let lastMasTouch = -20;
-  let lastMasSlide = -10;
+  let lastMasSlide = -16;
   let masSlideVar = 0;
   let masTouchVar = 0;
   btn = 1;
@@ -541,28 +613,31 @@ export function generateChartPackage(
     const tSec = stepToTime(step, firstBeatTime, bpm, masDiv);
     const inHL = isInHighlight(tSec, highlightWindows);
     const atInf = isNearAny(tSec, inflectionTimes, 0.35);
-    const atHook = isNearAny(tSec, hookAccentTimes, 0.12);
-    const atSustained = isNearAny(tSec, sustainedTimes, 0.2);
-    const atAnchor = isNearAny(tSec, slideAnchorTimes, 0.16);
+    const atHook = isNearAny(tSec, hookAccentTimes, 0.14);
+    const atSustained = isNearAny(tSec, sustainedTimes, 0.22);
+    const atAnchor = isNearAny(tSec, slideAnchorTimes, 0.2);
+    const isStrong = isStrongBeatStep(step, masDiv);
     const energy = masEnergy.get(step) ?? 0;
 
     if ((atInf || atSustained) && step - lastMasTouch >= 28) {
-      if (atInf) {
+      if (atInf || !isStrong) {
         const opp = oppositeButton(btn);
-        masSlots.set(step, `Chf[8:2]/${btn}bx/${opp}bx`);
+        masSlots.set(step, `Chf[4:2]/${btn}bx/${opp}bx`);
       } else {
-        const { token, nextBtn } = composeVariedSlide(btn, masSlideVar, '[8:2]', true, false);
-        masSlots.set(step, `Ch[4:1]/${token}`);
+        const { token, nextBtn } = composeVariedSlide(btn, masSlideVar, '[8:2]', true, false, inHL);
+        masSlots.set(step, `Ch[4:2]/${token}`);
         masSlideVar += 1;
         lastMasSlide = step;
         btn = nextBtn;
       }
       lastMasTouch = step;
-    } else if ((atAnchor || (step > 0 && step % 12 === 0)) && step - lastMasSlide >= 8) {
-      const { token, nextBtn } = composeVariedSlide(btn, masSlideVar, '[8:2]', true, true);
+    } else if (isStrong && (atAnchor || (step > 0 && step % 16 === 0)) && step - lastMasSlide >= 8) {
+      const { token, nextBtn } = composeVariedSlide(btn, masSlideVar, '[8:2]', true, true, inHL);
       const opp = oppositeButton(btn);
       if ((atHook || inHL) && step - lastMasTouch >= 20 && masSlideVar % 3 === 0) {
-        masSlots.set(step, `${token}/D${opp}`);
+        const oppTouch = pickFlowTouch(btn, nextBtn, masTouchVar, false, true);
+        masSlots.set(step, `${token}/${oppTouch}`);
+        masTouchVar += 1;
         lastMasTouch = step;
       } else if (!token.includes('*') && idx % 2 === 0) {
         masSlots.set(step, `${token}/${opp}x`);
@@ -573,12 +648,13 @@ export function generateChartPackage(
       lastMasSlide = step;
       btn = nextBtn;
     } else if (atHook && step - lastMasTouch >= 18) {
-      const tTok = masTouches[masTouchVar % masTouches.length];
+      const nextBtn = stepRingButton(btn, dir);
+      const tTok = pickFlowTouch(btn, nextBtn, masTouchVar, inHL && isStrong, true);
       const opp = oppositeButton(btn);
       masSlots.set(step, inHL ? `${tTok}/${btn}x/${opp}` : `${tTok}/${btn}`);
       masTouchVar += 1;
       lastMasTouch = step;
-      btn = stepRingButton(btn, dir);
+      btn = nextBtn;
     } else if (energy >= 0.9 && step % 8 === 0) {
       masSlots.set(step, `${btn}bx/${oppositeButton(btn)}bx`);
       btn = stepRingButton(btn, 2 * dir);

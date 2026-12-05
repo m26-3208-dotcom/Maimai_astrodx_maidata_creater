@@ -26,10 +26,10 @@ import { buildZipBlob, createDefaultBgPngBytes } from './lib/zipBuilder';
 type WorkspaceTab = 'studio' | 'python';
 
 const DIFFICULTIES: { key: DifficultyKey; label: string; level: number; rule: string }[] = [
-  { key: 'basic', label: 'Basic', level: 4, rule: '단순 Tap + 짧은 Hold 위주, 큰 전환점에만 0~1회 C 터치 (&lv_2=4)' },
-  { key: 'advanced', label: 'Advanced', level: 7, rule: 'Tap/Hold 중심, 마디 전환점에만 최소 Slide·터치 배치 (&lv_3=7)' },
-  { key: 'expert', label: 'Expert', level: 9, rule: '16비트 세분화, 다채로운 Slide + 훅 포인트 터치·지속음 터치 홀드 (&lv_4=9)' },
-  { key: 'master', label: 'Master', level: 13, rule: '스타 분기(*)·곡선 Slide + 반대편 터치/탭 연계, 지속음 터치 홀드 (&lv_5=13)' },
+  { key: 'basic', label: 'Basic', level: 4, rule: '기본 Tap 위주, 가끔 단순 Hold·강박 직선 Slide(-), C 터치 0~2회 (&lv_2=4)' },
+  { key: 'advanced', label: 'Advanced', level: 7, rule: '기본 Hold/Slide 도입 + 단발성 중앙 터치(C) 소수 배치 (&lv_3=7)' },
+  { key: 'expert', label: 'Expert', level: 9, rule: '강박 시작 다채로운 Slide(^, <, s, p, q) + 동선형 터치·2박 이상 Touch Hold (&lv_4=9)' },
+  { key: 'master', label: 'Master', level: 13, rule: '회전·곡선·스타 분기(*) Slide + 입체 Tap/Touch/Touch Hold 복합 패턴 (&lv_5=13)' },
 ];
 
 function sanitizeFilename(name: string): string {

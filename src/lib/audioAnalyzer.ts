@@ -58,14 +58,17 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
     const numFrames = Math.max(1, Math.floor((length - frameSize) / hopSize));
     const onsetEnv = new Float32Array(numFrames);
     const highRatioEnv = new Float32Array(numFrames);
+    const lowBandEnv = new Float32Array(numFrames);
     const rmsEnv = new Float32Array(numFrames);
 
     let prevEnergy = 0;
     let prevHighBand = 0;
+    let lpSample = 0;
     for (let f = 0; f < numFrames; f++) {
       const offset = f * hopSize;
       let energy = 0;
       let highBand = 0;
+      let lowEnergy = 0;
       let prevSample = mono[offset] || 0;
 
       for (let i = 0; i < frameSize; i++) {
@@ -73,10 +76,13 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
         energy += s * s;
         const diff = s - prevSample;
         highBand += diff * diff;
+        lpSample = 0.88 * lpSample + 0.12 * s;
+        lowEnergy += lpSample * lpSample;
         prevSample = s;
       }
 
       rmsEnv[f] = Math.sqrt(energy / frameSize);
+      lowBandEnv[f] = Math.sqrt(lowEnergy / frameSize);
       highRatioEnv[f] = energy > 1e-8 ? highBand / energy : 0;
       const logEnergy = Math.log1p(100 * (energy / frameSize));
       const logHigh = Math.log1p(100 * (highBand / frameSize));
@@ -178,8 +184,10 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
     const onsetStrengths = rawStrengths.map((v) => Math.min(1, v / maxStrength));
 
     let maxRms = 1e-6;
+    let maxLow = 1e-6;
     for (let i = 0; i < numFrames; i++) {
       if (rmsEnv[i] > maxRms) maxRms = rmsEnv[i];
+      if (lowBandEnv[i] > maxLow) maxLow = lowBandEnv[i];
     }
 
     // 1) Sparse high-salience vocal/snare hook points (min 3.2s gap -> no Touch spam)
@@ -195,12 +203,13 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
       }
     });
 
-    // 2) Sustained vocal/synth long-note moments (>= 0.75s calm RMS after onset)
+    // 2) Sustained vocal/synth long-note moments (>= 2 beats calm RMS after onset)
+    const minSustainedSec = Math.max(0.75, 1.85 * beatPeriodSec);
     const sustainedTimes: number[] = [];
     onsetTimes.forEach((t, idx) => {
       const nextT = idx + 1 < onsetTimes.length ? onsetTimes[idx + 1] : duration;
       const f = onsetFrameIndices[idx];
-      if (nextT - t >= 0.75 && rmsEnv[f] / maxRms >= 0.3) {
+      if (nextT - t >= minSustainedSec && rmsEnv[f] / maxRms >= 0.28) {
         if (sustainedTimes.length === 0 || t - sustainedTimes[sustainedTimes.length - 1] >= 4.0) {
           sustainedTimes.push(t);
         }
@@ -253,9 +262,13 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
 
     const slideAnchorTimes: number[] = [];
     beatTimes.forEach((bt, idx) => {
-      if (idx % 8 === 0) slideAnchorTimes.push(bt);
+      const fIdx = Math.min(numFrames - 1, Math.max(0, Math.round(bt * frameRate)));
+      if (idx % 8 === 0 || (idx % 2 === 0 && lowBandEnv[fIdx] / maxLow >= 0.58)) {
+        slideAnchorTimes.push(bt);
+      }
     });
     sustainedTimes.forEach((st) => slideAnchorTimes.push(st));
+    inflectionTimes.forEach((it) => slideAnchorTimes.push(it));
 
     firstBeatTime = Math.round(firstBeatTime * 1000) / 1000;
 

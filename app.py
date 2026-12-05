@@ -83,6 +83,7 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
         rms_max = float(np.max(rms)) if len(rms) > 0 and float(np.max(rms)) > 0 else 1.0
         rms_norm = rms / rms_max
 
+        # 1) Sparse high-salience vocal / snare / clap hook points (min 3.2s gap -> no Touch spam!)
         if len(onset_frames) > 0:
             clipped_frames = np.clip(onset_frames, 0, len(onset_env) - 1)
             raw_strengths = onset_env[clipped_frames]
@@ -91,7 +92,6 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
                 max_strength = 1.0
             onset_strengths = raw_strengths / max_strength
 
-            # 1) Sparse high-salience vocal / snare hook points (min 3.2s gap -> no Touch spam!)
             c_clipped = centroid[np.clip(onset_frames, 0, len(centroid) - 1)]
             centroid_high = float(np.percentile(centroid, 72)) if len(centroid) > 0 else 2400.0
             hook_candidates = [
@@ -104,19 +104,31 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
                 if not hook_accent_times or (t - hook_accent_times[-1]) >= 3.2:
                     hook_accent_times.append(t)
 
-            # 2) Sustained vocal/synth long-note moments (strong onset followed by >= 0.75s calm RMS)
+            # 2) Sustained vocal/synth long-note moments (>= 2 beats duration with steady RMS)
+            beat_period_sec = 60.0 / bpm_val
+            min_sustained_sec = max(0.75, 1.85 * beat_period_sec)
             sustained_times: List[float] = []
             for idx_o, t in enumerate(onset_times):
                 next_t = float(onset_times[idx_o + 1]) if idx_o + 1 < len(onset_times) else duration
-                if next_t - float(t) >= 0.75:
+                if next_t - float(t) >= min_sustained_sec:
                     f_idx = min(len(rms_norm) - 1, int(onset_frames[idx_o]))
-                    if rms_norm[f_idx] >= 0.30 and (not sustained_times or float(t) - sustained_times[-1] >= 4.0):
+                    if rms_norm[f_idx] >= 0.28 and (
+                        not sustained_times or float(t) - sustained_times[-1] >= 4.0
+                    ):
                         sustained_times.append(float(t))
         else:
             onset_times = beat_times.copy()
             onset_strengths = np.ones_like(onset_times, dtype=float)
             hook_accent_times = []
             sustained_times = []
+
+        # Low-frequency bass / string sustain energy via STFT (< 260 Hz)
+        stft_mag = np.abs(librosa.stft(y, n_fft=2048, hop_length=hop_length))
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+        bass_mask = freqs <= 260.0
+        bass_env = np.mean(stft_mag[bass_mask, :], axis=0) if np.any(bass_mask) else rms_norm
+        bass_max = float(np.max(bass_env)) if len(bass_env) > 0 and float(np.max(bass_env)) > 0 else 1.0
+        bass_norm = bass_env / bass_max
 
         # 8-second segment analysis for highlights and structural inflections
         window_sec = 8.0
@@ -157,13 +169,16 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
             if (curr_e - prev_e >= 0.14) or (curr_o - prev_o >= 8):
                 inflection_times.append(section_summary[idx]["start"])
 
-        # 3) Slide anchor points: 2-bar/4-bar phrase transitions & sustained bass/string beats
+        # 3) Slide anchor points: strong bass/string beats, 2-bar/4-bar phrase turns, sustained notes, inflections
         slide_anchor_times: List[float] = []
         for b_idx, bt in enumerate(beat_times):
-            if b_idx % 8 == 0:
+            f_idx = min(len(bass_norm) - 1, int(librosa.time_to_frames(bt, sr=sr, hop_length=hop_length)))
+            if b_idx % 8 == 0 or (b_idx % 2 == 0 and bass_norm[f_idx] >= 0.58):
                 slide_anchor_times.append(float(bt))
         for st_t in sustained_times:
             slide_anchor_times.append(st_t)
+        for inf_t in inflection_times:
+            slide_anchor_times.append(inf_t)
 
         return {
             "bpm": round(bpm_val, 2),
@@ -213,6 +228,38 @@ def _is_near_any(timestamp: float, targets: List[float], tolerance: float = 0.25
     return any(abs(timestamp - t) <= tolerance for t in targets)
 
 
+def _is_strong_beat_step(step: int, division: int) -> bool:
+    """Return True only on Beat 1 or Beat 3 of a 4/4 measure."""
+    half_measure = max(1, division // 2)
+    return step >= 0 and (step % half_measure == 0)
+
+
+def _pick_flow_touch(
+    btn: int,
+    next_btn: int,
+    variant_idx: int,
+    in_highlight: bool = False,
+    pair_with_tap: bool = False,
+) -> str:
+    """
+    Select Touch sensor purposefully:
+    - C / Cf for climax central hits
+    - A/B/D/E directional codes aligned with opposite-hand Tap pairing or movement trajectory
+    """
+    if in_highlight and variant_idx % 3 == 0:
+        return "Cf" if variant_idx % 2 == 0 else "C"
+
+    if pair_with_tap:
+        opp = _opposite_button(btn)
+        # Alternate opposite-side outer/inner/diagonal zones for comfortable non-crossing hand ergonomics
+        zones = (f"A{opp}", f"B{opp}", f"D{opp}", f"E{opp}")
+        return zones[variant_idx % len(zones)]
+
+    # Single flow touch guiding player's hand smoothly toward next_btn
+    zones = (f"B{btn}", f"A{next_btn}", f"D{next_btn}", f"E{btn}")
+    return zones[variant_idx % len(zones)]
+
+
 def _build_simai_body(
     bpm: float,
     division: int,
@@ -242,35 +289,41 @@ def _compose_varied_slide(
     duration_tag: str,
     allow_advanced_shapes: bool = True,
     allow_star_split: bool = False,
+    in_highlight: bool = False,
 ) -> Tuple[str, int]:
     """
-    Compose varied Simai Slide notations avoiding repetitive straight lines or single directions.
+    Compose varied Simai Slide notations where endpoints land symmetrically (+4)
+    or diagonally (+2/+3/+5/+6) so the player's next hand movement flows cleanly.
     Returns (simai_slide_token, recommended_next_button).
     """
     cw = (variant_idx % 2) == 0
     step_dir = 1 if cw else -1
 
     if not allow_advanced_shapes:
-        # Advanced tier: alternate straight (-), curve (^), and outer arc (> / <)
+        # Advanced tier: straight (-), angled (^ / v), and outer arc (> / <)
         mode = variant_idx % 4
         if mode == 0:
-            end_btn = _step_ring_button(start_btn, 4)
+            end_btn = _step_ring_button(start_btn, 4)  # symmetric opposite
             return f"{start_btn}-{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
         if mode == 1:
-            end_btn = _step_ring_button(start_btn, 3 * step_dir)
+            end_btn = _step_ring_button(start_btn, 3 * step_dir)  # diagonal
             return f"{start_btn}^{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
         if mode == 2:
-            end_btn = _step_ring_button(start_btn, 4)
+            end_btn = _step_ring_button(start_btn, 4)  # symmetric arc
             arc = ">" if cw else "<"
             return f"{start_btn}{arc}{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
         end_btn = _step_ring_button(start_btn, 2 * step_dir)
         return f"{start_btn}v{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
 
-    # Expert / Master: rich alternation of ^, v, <, >, s, z, p, q, pp, qq, V, and star-splits (*)
-    if allow_star_split and variant_idx % 5 == 0:
-        # Star-note branching: one star splits into two paths across the screen
-        end_a = _step_ring_button(start_btn, 4)
-        end_b = _step_ring_button(start_btn, 2 * step_dir)
+    # Master star-note branching (*) on highlights or periodic strong beats
+    if allow_star_split and (variant_idx % 4 == 0 if in_highlight else variant_idx % 6 == 0):
+        end_a = _step_ring_button(start_btn, 4)  # symmetric
+        end_b = _step_ring_button(start_btn, 2 * step_dir)  # diagonal
+        if in_highlight and variant_idx % 8 == 0:
+            return (
+                f"{start_btn}p{end_a}{duration_tag}*q{end_a}{duration_tag}",
+                _step_ring_button(end_a, step_dir),
+            )
         arc = ">" if cw else "<"
         return (
             f"{start_btn}-{end_a}{duration_tag}*{arc}{end_b}{duration_tag}",
@@ -278,48 +331,66 @@ def _compose_varied_slide(
         )
 
     if allow_star_split and variant_idx % 7 == 0:
-        # Chained 3-point sweep across screen
         mid_btn = _step_ring_button(start_btn, 3 * step_dir)
         end_btn = _step_ring_button(start_btn, 6 * step_dir)
         return f"{start_btn}-{mid_btn}>{end_btn}[4:2]", _step_ring_button(end_btn, step_dir)
 
-    shape_cycle = variant_idx % 9
-    if shape_cycle == 0:
-        end_btn = _step_ring_button(start_btn, 4)
-        return f"{start_btn}s{end_btn}{duration_tag}", _step_ring_button(end_btn, 1)
-    if shape_cycle == 1:
-        end_btn = _step_ring_button(start_btn, 4)
-        return f"{start_btn}z{end_btn}{duration_tag}", _step_ring_button(end_btn, -1)
-    if shape_cycle == 2:
-        end_btn = _step_ring_button(start_btn, 3 * step_dir)
-        return f"{start_btn}p{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
-    if shape_cycle == 3:
+    # Alternate curved (s/z/</>), rotational loops (p/q/pp/qq), and angled (^/v/V)
+    if in_highlight:
+        hl_cycle = variant_idx % 6
+        if hl_cycle == 0:
+            end_btn = _step_ring_button(start_btn, 4)
+            return f"{start_btn}s{end_btn}{duration_tag}", _step_ring_button(end_btn, 1)
+        if hl_cycle == 1:
+            end_btn = _step_ring_button(start_btn, 4)
+            return f"{start_btn}z{end_btn}{duration_tag}", _step_ring_button(end_btn, -1)
+        if hl_cycle == 2:
+            end_btn = _step_ring_button(start_btn, 2 * step_dir)
+            return f"{start_btn}pp{end_btn}{duration_tag}", _step_ring_button(end_btn, 1)
+        if hl_cycle == 3:
+            end_btn = _step_ring_button(start_btn, 2 * step_dir)
+            return f"{start_btn}qq{end_btn}{duration_tag}", _step_ring_button(end_btn, -1)
+        if hl_cycle == 4:
+            end_btn = _step_ring_button(start_btn, 3 * step_dir)
+            return f"{start_btn}p{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
         end_btn = _step_ring_button(start_btn, 3 * step_dir)
         return f"{start_btn}q{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
-    if shape_cycle == 4:
-        mid_btn = _step_ring_button(start_btn, 2 * step_dir)
-        end_btn = _step_ring_button(start_btn, 4)
-        return f"{start_btn}V{mid_btn}{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
-    if shape_cycle == 5:
+
+    shape_cycle = variant_idx % 8
+    if shape_cycle == 0:
+        end_btn = _step_ring_button(start_btn, 3 * step_dir)
+        return f"{start_btn}^{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 1:
         end_btn = _step_ring_button(start_btn, 4)
         arc = ">" if cw else "<"
         return f"{start_btn}{arc}{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 2:
+        mid_btn = _step_ring_button(start_btn, 2 * step_dir)
+        end_btn = _step_ring_button(start_btn, 4)
+        return f"{start_btn}V{mid_btn}{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 3:
+        end_btn = _step_ring_button(start_btn, 4)
+        return f"{start_btn}s{end_btn}{duration_tag}", _step_ring_button(end_btn, 1)
+    if shape_cycle == 4:
+        end_btn = _step_ring_button(start_btn, 3 * step_dir)
+        return f"{start_btn}p{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 5:
+        end_btn = _step_ring_button(start_btn, 4)
+        return f"{start_btn}z{end_btn}{duration_tag}", _step_ring_button(end_btn, -1)
     if shape_cycle == 6:
-        end_btn = _step_ring_button(start_btn, 2 * step_dir)
-        return f"{start_btn}pp{end_btn}{duration_tag}", _step_ring_button(end_btn, 1)
-    if shape_cycle == 7:
-        end_btn = _step_ring_button(start_btn, 2 * step_dir)
-        return f"{start_btn}qq{end_btn}{duration_tag}", _step_ring_button(end_btn, -1)
+        end_btn = _step_ring_button(start_btn, 3 * step_dir)
+        return f"{start_btn}q{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
 
-    end_btn = _step_ring_button(start_btn, 3 * step_dir)
-    return f"{start_btn}^{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    end_btn = _step_ring_button(start_btn, 2 * step_dir)
+    return f"{start_btn}v{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
 
 
 def generate_basic_chart(analysis: Dict[str, Any]) -> str:
     """
     Basic (Level 4):
-    - Predominantly simple Tap notes + occasional short Hold (`1h[4:1]`).
-    - Touch note (`C`) appears at most once at the biggest transition/highlight entry. No Slides.
+    - Predominantly simple Tap notes, very occasional simple Hold (`1h[4:1]`)
+      and rare straight Slide (`1-5[4:2]`) strictly on strong beats (1 or 3).
+    - Touch note (`C`) omitted or limited to at most 1-2 times per song at biggest transitions.
     """
     bpm = float(analysis["bpm"])
     first_beat = float(analysis["first_beat_time"])
@@ -333,13 +404,13 @@ def generate_basic_chart(analysis: Dict[str, Any]) -> str:
 
     slot_notes: Dict[int, str] = {}
     last_step = -min_step_gap
+    last_slide_step = -16
     btn = 1
-    target_touch_step = (
-        _time_to_step(inflections[0], first_beat, bpm, division)
-        if inflections
-        else total_steps // 2
-    )
+    target_touch_steps = [
+        _time_to_step(t, first_beat, bpm, division) for t in inflections[:2]
+    ] or [total_steps // 2]
     touch_used = 0
+    max_touches = 2 if duration >= 50.0 else 1
 
     for idx, t in enumerate(beat_times):
         if t < first_beat - 0.05:
@@ -348,9 +419,21 @@ def generate_basic_chart(analysis: Dict[str, Any]) -> str:
         if step < 0 or step > total_steps or step - last_step < min_step_gap:
             continue
 
-        if touch_used < 1 and abs(step - target_touch_step) <= 1:
+        at_target_touch = any(abs(step - ts) <= 1 for ts in target_touch_steps)
+        if touch_used < max_touches and at_target_touch and _is_strong_beat_step(step, division):
             slot_notes[step] = "C"
             touch_used += 1
+        elif (
+            idx > 0
+            and _is_strong_beat_step(step, division)
+            and step % 16 == 0
+            and (step - last_slide_step >= 16)
+            and step + 2 <= total_steps
+        ):
+            opp = _opposite_button(btn)
+            slot_notes[step] = f"{btn}-{opp}[4:2]"
+            last_slide_step = step
+            btn = _step_ring_button(opp, 1)
         elif idx > 0 and idx % 10 == 0 and step + 2 <= total_steps:
             slot_notes[step] = f"{btn}h[4:1]"
             btn = _step_ring_button(btn, 2)
@@ -366,9 +449,8 @@ def generate_basic_chart(analysis: Dict[str, Any]) -> str:
 def generate_advanced_chart(analysis: Dict[str, Any]) -> str:
     """
     Advanced (Level 7):
-    - Built primarily on Taps and simple Holds (`1h[8:2]`, `1h[4:1]`).
-    - Slides and Touch notes (`C`, `B1`, `D5`) are placed minimally ONLY at major
-      measure transitions / structural inflection points (never spammed!).
+    - Introduces basic Holds (`1h[8:2]`) and basic Slides (`-`, `^`, `<`, `>`) strictly on strong beats.
+    - Introduces a small number of single central Touch (`C`) hits strictly on major transitions/climax.
     """
     bpm = float(analysis["bpm"])
     first_beat = float(analysis["first_beat_time"])
@@ -377,6 +459,7 @@ def generate_advanced_chart(analysis: Dict[str, Any]) -> str:
     onset_times = np.asarray(analysis["onset_times"], dtype=float)
     onset_strengths = np.asarray(analysis["onset_strengths"], dtype=float)
     inflections = analysis.get("inflection_times", [])
+    hooks = analysis.get("hook_accent_times", [])
     sustained = analysis.get("sustained_times", [])
 
     division = 8
@@ -399,12 +482,10 @@ def generate_advanced_chart(analysis: Dict[str, Any]) -> str:
 
     sorted_steps = sorted(step_energy.keys())
     slot_notes: Dict[int, str] = {}
-    adv_touches = ["C", "B1", "D5", "E3"]
     last_step = -2
     last_touch_step = -32
     last_slide_step = -24
     slide_variant = 0
-    touch_variant = 0
     btn = 1
 
     for idx, step in enumerate(sorted_steps):
@@ -415,21 +496,22 @@ def generate_advanced_chart(analysis: Dict[str, Any]) -> str:
 
         t_sec = _step_to_time(step, first_beat, bpm, division)
         at_major_transition = _is_near_any(t_sec, inflections, 0.35) or (step > 0 and step % 64 == 0)
+        at_hook = _is_near_any(t_sec, hooks, 0.14)
         at_sustained = _is_near_any(t_sec, sustained, 0.25)
+        is_strong_beat = _is_strong_beat_step(step, division)
         energy = step_energy[step]
 
-        # Minimal Touch strictly at major section transitions (min 4 measures apart)
-        if at_major_transition and (step - last_touch_step >= 32):
-            slot_notes[step] = adv_touches[touch_variant % len(adv_touches)]
-            touch_variant += 1
+        # Small number of single central Touch (`C`) at major transitions / vocal hooks
+        if (at_major_transition or (at_hook and is_strong_beat)) and (step - last_touch_step >= 32):
+            slot_notes[step] = "C"
             last_touch_step = step
             btn = _step_ring_button(btn, 1)
-        # Minimal Slide only at major 4-bar/8-bar phrase turns or sustained bass notes
-        elif (at_major_transition or at_sustained or (step > 0 and step % 32 == 0)) and (
-            step - last_slide_step >= 24
+        # Basic Slides starting strictly on Beat 1 or Beat 3
+        elif is_strong_beat and (at_major_transition or at_sustained or (step > 0 and step % 24 == 0)) and (
+            step - last_slide_step >= 16
         ):
             slide_tok, next_btn = _compose_varied_slide(
-                btn, slide_variant, "[4:1]", allow_advanced_shapes=False
+                btn, slide_variant, "[4:2]", allow_advanced_shapes=False
             )
             slot_notes[step] = slide_tok
             slide_variant += 1
@@ -454,10 +536,11 @@ def generate_advanced_chart(analysis: Dict[str, Any]) -> str:
 def generate_expert_chart(analysis: Dict[str, Any]) -> str:
     """
     Expert (Level 9):
-    - 16th-note rhythmic phrasing with interlocking Tap-Hold-Slide-Touch combos.
-    - Touch notes ONLY on high-salience vocal/snare hooks and pre-highlight transitions (>= 16-beat gap).
-    - Touch Holds placed specifically on sustained vocal/synth long-note moments.
-    - Varied Slide curves (^, v, <, >, s, z, p, q) synced to bass/string/beat transitions.
+    - 16th-note complex rhythmic phrasing.
+    - Slides start strictly on Beat 1 or Beat 3 (`step % 8 == 0`), using varied trajectories
+      (^, v, <, >, s, z, p, q, V) with symmetric/diagonal endpoints flowing into next_btn.
+    - Touch notes (`C` at climax, directional `A`/`B`/`D`/`E` along Tap flow) placed strictly on
+      vocal/snare hooks or inflection transitions. Touch Holds (`Ch[4:2]`, `B1h[4:2]`) >= 2 beats.
     """
     bpm = float(analysis["bpm"])
     first_beat = float(analysis["first_beat_time"])
@@ -491,9 +574,8 @@ def generate_expert_chart(analysis: Dict[str, Any]) -> str:
 
     sorted_steps = sorted(step_energy.keys())
     slot_notes: Dict[int, str] = {}
-    exp_touches = ["C", "D2", "E5", "B1", "Cf", "D6"]
     last_step = -4
-    last_touch_step = -24  # Enforce >= 1.5 measures between Touch placements (no spam)
+    last_touch_step = -24
     last_slide_step = -16
     slide_variant = 0
     touch_variant = 0
@@ -504,9 +586,10 @@ def generate_expert_chart(analysis: Dict[str, Any]) -> str:
         t_sec = _step_to_time(step, first_beat, bpm, division)
         in_highlight = _is_in_highlight(t_sec, highlights)
         at_inflection = _is_near_any(t_sec, inflections, 0.35)
-        at_hook = _is_near_any(t_sec, hooks, 0.12)
-        at_sustained = _is_near_any(t_sec, sustained, 0.20)
-        at_slide_anchor = _is_near_any(t_sec, slide_anchors, 0.16)
+        at_hook = _is_near_any(t_sec, hooks, 0.14)
+        at_sustained = _is_near_any(t_sec, sustained, 0.22)
+        at_slide_anchor = _is_near_any(t_sec, slide_anchors, 0.20)
+        is_strong_beat = _is_strong_beat_step(step, division)
 
         min_gap = 1 if (in_highlight or step_energy[step] > 0.78) and (idx % 5 == 0) else 2
         if step - last_step < min_gap:
@@ -514,22 +597,29 @@ def generate_expert_chart(analysis: Dict[str, Any]) -> str:
 
         energy = step_energy[step]
 
-        # 1) Sustained long vocal/synth pad -> Touch Hold paired with light outer tap/hold
+        # 1) Sustained >= 2-beat vocal/synth pad -> >= 2-beat Touch Hold ([4:2])
         if (at_sustained or at_inflection) and (step - last_touch_step >= 32):
             opp = _opposite_button(btn)
-            slot_notes[step] = f"Ch[4:1]/{opp}" if idx % 2 == 0 else f"B{btn}h[8:2]/{opp}"
+            slot_notes[step] = f"Ch[4:2]/{opp}" if idx % 2 == 0 else f"B{opp}h[4:2]/{btn}"
             last_touch_step = step
             btn = _step_ring_button(btn, direction)
-        # 2) Varied Slide synced to bass/string/beat transition + opposite-side tap/touch interplay
-        elif (at_slide_anchor or (step > 0 and step % 16 == 0)) and (step - last_slide_step >= 12):
+        # 2) Star-note Slide strictly on strong beat (Beat 1 or Beat 3)
+        elif is_strong_beat and (at_slide_anchor or (step > 0 and step % 16 == 0)) and (
+            step - last_slide_step >= 16
+        ):
             slide_tok, next_btn = _compose_varied_slide(
-                btn, slide_variant, "[8:2]", allow_advanced_shapes=True, allow_star_split=False
+                btn,
+                slide_variant,
+                "[8:2]",
+                allow_advanced_shapes=True,
+                allow_star_split=False,
+                in_highlight=in_highlight,
             )
             opp = _opposite_button(btn)
             if in_highlight and (step - last_touch_step >= 24) and slide_variant % 3 == 0:
-                # Trace slide on one side while hitting Touch on opposite side
-                opposite_touch = f"D{opp}" if slide_variant % 2 == 0 else "C"
-                slot_notes[step] = f"{slide_tok}/{opposite_touch}"
+                opp_touch = _pick_flow_touch(btn, next_btn, touch_variant, in_highlight=False, pair_with_tap=True)
+                slot_notes[step] = f"{slide_tok}/{opp_touch}"
+                touch_variant += 1
                 last_touch_step = step
             elif in_highlight:
                 slot_notes[step] = f"{slide_tok}/{opp}"
@@ -538,13 +628,20 @@ def generate_expert_chart(analysis: Dict[str, Any]) -> str:
             slide_variant += 1
             last_slide_step = step
             btn = next_btn
-        # 3) Ear-catching vocal/snare hook -> single purposeful Touch Note (never spammed!)
+        # 3) Vocal high / snare / clap hook -> rhythmic Touch paired along Tap hand flow
         elif at_hook and (step - last_touch_step >= 20):
-            touch_tok = exp_touches[touch_variant % len(exp_touches)]
-            slot_notes[step] = f"{touch_tok}/{btn}"
+            next_btn = _step_ring_button(btn, direction)
+            t_tok = _pick_flow_touch(
+                btn,
+                next_btn,
+                touch_variant,
+                in_highlight=(in_highlight and is_strong_beat),
+                pair_with_tap=True,
+            )
+            slot_notes[step] = f"{t_tok}/{btn}"
             touch_variant += 1
             last_touch_step = step
-            btn = _step_ring_button(btn, direction)
+            btn = next_btn
         # 4) Outer Hold on moderate gaps
         elif idx % 10 == 0:
             slot_notes[step] = f"{btn}xh[8:2]" if in_highlight else f"{btn}h[8:2]"
@@ -568,10 +665,11 @@ def generate_expert_chart(analysis: Dict[str, Any]) -> str:
 def generate_master_chart(analysis: Dict[str, Any]) -> str:
     """
     Master (Level 13):
-    - Dense 16th-note phrasing, EX/Break accents, and rich interlocking Tap-Hold-Slide-Touch patterns.
-    - Touch notes strictly anchored to vocal/snare hooks & pre-highlight transitions (>= 16-step gap).
-    - Touch Holds strictly placed on sustained vocal/synth long notes & inflection climaxes.
-    - Varied Slide curves & star-note splits (*) synced to bass/string/phrase anchors.
+    - Dense 16th-note phrasing, EX/Break accents, and 3D interlocking Tap-Hold-Slide-Touch combos.
+    - Star-note Slides (*) start strictly on Beat 1 or Beat 3 (`step % 8 == 0`) with rotational/curved
+      routes and symmetric/diagonal endpoints synced to bass/string/inflection anchors.
+    - Touch (`C` climax, `A`/`B`/`D`/`E` hand-flow paired) on vocal/snare hooks; Touch Holds (`[4:2]`)
+      >= 2 beats on sustained vocal/synth long-note passages.
     """
     bpm = float(analysis["bpm"])
     first_beat = float(analysis["first_beat_time"])
@@ -607,10 +705,9 @@ def generate_master_chart(analysis: Dict[str, Any]) -> str:
 
     sorted_steps = sorted(step_energy.keys())
     slot_notes: Dict[int, str] = {}
-    mas_touches = ["C", "D2", "E5", "B1", "Cf", "D7", "E3"]
     last_step = -2
-    last_touch_step = -20  # Keep Touch intentional & musical rather than beat-spamming
-    last_slide_step = -10
+    last_touch_step = -20
+    last_slide_step = -16
     slide_variant = 0
     touch_variant = 0
     btn = 1
@@ -623,38 +720,48 @@ def generate_master_chart(analysis: Dict[str, Any]) -> str:
         t_sec = _step_to_time(step, first_beat, bpm, division)
         in_highlight = _is_in_highlight(t_sec, highlights)
         at_inflection = _is_near_any(t_sec, inflections, 0.35)
-        at_hook = _is_near_any(t_sec, hooks, 0.12)
-        at_sustained = _is_near_any(t_sec, sustained, 0.20)
-        at_slide_anchor = _is_near_any(t_sec, slide_anchors, 0.16)
+        at_hook = _is_near_any(t_sec, hooks, 0.14)
+        at_sustained = _is_near_any(t_sec, sustained, 0.22)
+        at_slide_anchor = _is_near_any(t_sec, slide_anchors, 0.20)
+        is_strong_beat = _is_strong_beat_step(step, division)
         energy = step_energy[step]
 
-        # 1) Inflection / sustained climax -> Touch Hold + outer Break/Slide interlock
+        # 1) >= 2-beat Sustained pad / inflection climax -> >= 2-beat Touch Hold ([4:2]) + Slide/Break interlock
         if (at_inflection or at_sustained) and (step - last_touch_step >= 28):
-            if at_inflection:
+            if at_inflection or not is_strong_beat:
                 opp = _opposite_button(btn)
-                slot_notes[step] = f"Chf[8:2]/{btn}bx/{opp}bx"
+                slot_notes[step] = f"Chf[4:2]/{btn}bx/{opp}bx"
             else:
                 slide_tok, next_btn = _compose_varied_slide(
-                    btn, slide_variant, "[8:2]", allow_advanced_shapes=True, allow_star_split=False
+                    btn,
+                    slide_variant,
+                    "[8:2]",
+                    allow_advanced_shapes=True,
+                    allow_star_split=False,
+                    in_highlight=in_highlight,
                 )
-                slot_notes[step] = f"Ch[4:1]/{slide_tok}"
+                slot_notes[step] = f"Ch[4:2]/{slide_tok}"
                 slide_variant += 1
                 last_slide_step = step
                 btn = next_btn
             last_touch_step = step
-        # 2) Diverse Slide + Star-note branching synced to bass/string/beat transitions
-        elif (at_slide_anchor or (step > 0 and step % 12 == 0)) and (step - last_slide_step >= 8):
+        # 2) Varied Slide & Star-note splits strictly on Beat 1 or Beat 3 (strong beat!)
+        elif is_strong_beat and (at_slide_anchor or (step > 0 and step % 16 == 0)) and (
+            step - last_slide_step >= 8
+        ):
             slide_tok, next_btn = _compose_varied_slide(
                 btn,
                 slide_variant,
                 "[8:2]",
                 allow_advanced_shapes=True,
                 allow_star_split=True,
+                in_highlight=in_highlight,
             )
             opp = _opposite_button(btn)
             if (at_hook or in_highlight) and (step - last_touch_step >= 20) and slide_variant % 3 == 0:
-                # Organic 3D combo: trace slide while tapping opposite Touch sensor
-                slot_notes[step] = f"{slide_tok}/D{opp}"
+                opp_touch = _pick_flow_touch(btn, next_btn, touch_variant, in_highlight=False, pair_with_tap=True)
+                slot_notes[step] = f"{slide_tok}/{opp_touch}"
+                touch_variant += 1
                 last_touch_step = step
             elif "*" not in slide_tok and idx % 2 == 0:
                 slot_notes[step] = f"{slide_tok}/{opp}x"
@@ -663,14 +770,21 @@ def generate_master_chart(analysis: Dict[str, Any]) -> str:
             slide_variant += 1
             last_slide_step = step
             btn = next_btn
-        # 3) High-salience vocal/snare hook -> crisp Touch + outer tap accent
+        # 3) High-salience vocal/snare hook -> C on climax downbeat or A/B/D/E flow Touch + Tap
         elif at_hook and (step - last_touch_step >= 18):
-            t_tok = mas_touches[touch_variant % len(mas_touches)]
+            next_btn = _step_ring_button(btn, direction)
+            t_tok = _pick_flow_touch(
+                btn,
+                next_btn,
+                touch_variant,
+                in_highlight=(in_highlight and is_strong_beat),
+                pair_with_tap=True,
+            )
             opp = _opposite_button(btn)
             slot_notes[step] = f"{t_tok}/{btn}x/{opp}" if in_highlight else f"{t_tok}/{btn}"
             touch_variant += 1
             last_touch_step = step
-            btn = _step_ring_button(btn, direction)
+            btn = next_btn
         # 4) Break + EX peak hits
         elif energy >= 0.90 and (step % 8 == 0):
             opp = _opposite_button(btn)
@@ -838,10 +952,10 @@ def main() -> None:
         st.markdown("---")
         st.subheader("난이도별 조화로운 노트 배치")
         st.markdown(
-            "- **Basic (Lv.4)**: 단순 Tap + 가끔 짧은 Hold, 큰 전환점에만 0~1회 `C` 터치\n"
-            "- **Advanced (Lv.7)**: 기본 Tap/Hold 중심, 주요 마디 전환점에만 최소한의 Slide·Touch 배치\n"
-            "- **Expert (Lv.9)**: 16비트 리듬 + 다양한 곡선/루프 Slide, 보컬·스네어 훅에만 절제된 Touch & 지속음 Touch Hold\n"
-            "- **Master (Lv.13)**: 입체 스타 분기(`*`) Slide + 반대편 Touch/Tap 연계, 지속음 Touch Hold & Break/EX 복합 패턴"
+            "- **Basic (Lv.4)**: 기본 Tap 위주, 가끔 단순 Hold 및 강박 직선 Slide(`-`), `C` 터치 0~2회 최소화\n"
+            "- **Advanced (Lv.7)**: 기본 Hold/Slide 도입 + 단발성 `C` 터치 소수 배치\n"
+            "- **Expert (Lv.9)**: 강박 시작 다채로운 Slide(`^`, `<`, `s`, `z`, `p`, `q`) + 동선형 터치(`A`~`E`)·2박 이상 Touch Hold\n"
+            "- **Master (Lv.13)**: 회전·곡선·스타 분기(`*`) Slide + 입체 Tap/Touch/Touch Hold 복합 고난도 패턴"
         )
 
     st.markdown("---")
