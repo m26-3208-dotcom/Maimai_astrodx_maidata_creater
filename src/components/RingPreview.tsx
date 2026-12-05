@@ -1,0 +1,219 @@
+import { useEffect, useRef } from 'react';
+import type { ParsedNoteEvent } from '../lib/chartGenerator';
+
+interface RingPreviewProps {
+  events: ParsedNoteEvent[];
+  currentTime: number;
+  bgUrl: string | null;
+  difficultyLabel: string;
+  level: number;
+}
+
+const BUTTON_ANGLES = Array.from({ length: 8 }, (_, idx) => {
+  const deg = -90 + 22.5 + idx * 45;
+  return (deg * Math.PI) / 180;
+});
+
+export function RingPreview({
+  events,
+  currentTime,
+  bgUrl,
+  difficultyLabel,
+  level,
+}: RingPreviewProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgImageRef = useRef<HTMLImageElement | null>(null);
+
+  useEffect(() => {
+    if (!bgUrl) {
+      bgImageRef.current = null;
+      return;
+    }
+    const img = new Image();
+    img.src = bgUrl;
+    img.onload = () => {
+      bgImageRef.current = img;
+    };
+  }, [bgUrl]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const size = 380;
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== size * dpr || canvas.height !== size * dpr) {
+      canvas.width = size * dpr;
+      canvas.height = size * dpr;
+    }
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, size, size);
+
+    const cx = size / 2;
+    const cy = size / 2;
+    const ringRadius = 148;
+    const innerSpawnRadius = 34;
+    const approachWindow = 0.72;
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringRadius + 24, 0, Math.PI * 2);
+    ctx.fillStyle = '#0F172A';
+    ctx.fill();
+
+    if (bgImageRef.current) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.globalAlpha = 0.34;
+      const img = bgImageRef.current;
+      const scale = Math.max((ringRadius * 2) / img.width, (ringRadius * 2) / img.height);
+      const dw = img.width * scale;
+      const dh = img.height * scale;
+      ctx.drawImage(img, cx - dw / 2, cy - dh / 2, dw, dh);
+      ctx.restore();
+    }
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.35)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerSpawnRadius, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    BUTTON_ANGLES.forEach((angle, idx) => {
+      const bx = cx + Math.cos(angle) * ringRadius;
+      const by = cy + Math.sin(angle) * ringRadius;
+
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(angle) * innerSpawnRadius, cy + Math.sin(angle) * innerSpawnRadius);
+      ctx.lineTo(bx, by);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(bx, by, 7, 0, Math.PI * 2);
+      ctx.fillStyle = '#1E293B';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.65)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        String(idx + 1),
+        cx + Math.cos(angle) * (ringRadius + 16),
+        cy + Math.sin(angle) * (ringRadius + 16)
+      );
+    });
+
+    for (const ev of events) {
+      const dt = ev.time - currentTime;
+      if (dt < -0.14 || dt > approachWindow) continue;
+
+      const progress = Math.max(0, Math.min(1.08, 1 - dt / approachWindow));
+      const r = innerSpawnRadius + (ringRadius - innerSpawnRadius) * progress;
+      const hitFlash = dt <= 0.04 && dt >= -0.12;
+
+      const primaryColor = ev.isBreak
+        ? '#F97316'
+        : ev.isEach
+          ? '#FACC15'
+          : ev.isSlide
+            ? '#38BDF8'
+            : '#F472B6';
+
+      if (ev.isSlide && ev.buttons[0] && ev.slideTargets.length > 0) {
+        const a1 = BUTTON_ANGLES[ev.buttons[0] - 1];
+        ev.slideTargets.forEach((targetBtn) => {
+          const a2 = BUTTON_ANGLES[targetBtn - 1];
+          if (a1 === undefined || a2 === undefined) return;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a1) * ringRadius, cy + Math.sin(a1) * ringRadius);
+          ctx.lineTo(cx + Math.cos(a2) * ringRadius, cy + Math.sin(a2) * ringRadius);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+          ctx.lineWidth = 3;
+          ctx.setLineDash([6, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        });
+      }
+
+      if (ev.isCenterTouch) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 18 * Math.max(0.4, progress), 0, Math.PI * 2);
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+
+      ev.buttons.forEach((btnNum) => {
+        const angle = BUTTON_ANGLES[btnNum - 1];
+        if (angle === undefined) return;
+        const nx = cx + Math.cos(angle) * r;
+        const ny = cy + Math.sin(angle) * r;
+
+        if (ev.isEx) {
+          ctx.beginPath();
+          ctx.arc(nx, ny, 16, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(254, 240, 138, 0.9)';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(nx, ny, ev.isHold ? 13 : 11, 0, Math.PI * 2);
+        ctx.fillStyle = hitFlash ? '#FFFFFF' : '#0F172A';
+        ctx.fill();
+        ctx.strokeStyle = primaryColor;
+        ctx.lineWidth = ev.isBreak ? 4 : 3;
+        ctx.stroke();
+
+        if (hitFlash) {
+          ctx.beginPath();
+          ctx.arc(
+            cx + Math.cos(angle) * ringRadius,
+            cy + Math.sin(angle) * ringRadius,
+            18,
+            0,
+            Math.PI * 2
+          );
+          ctx.strokeStyle = primaryColor;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      });
+    }
+
+    ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
+    ctx.font = '600 11px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${difficultyLabel} Lv.${level}`, cx, cy);
+
+    ctx.restore();
+  }, [events, currentTime, bgUrl, difficultyLabel, level]);
+
+  return (
+    <div className="flex flex-col items-center justify-center">
+      <canvas
+        ref={canvasRef}
+        className="w-[340px] h-[340px] sm:w-[380px] sm:h-[380px] rounded-full"
+        aria-label="maimai 8-button chart ring preview"
+      />
+    </div>
+  );
+}
