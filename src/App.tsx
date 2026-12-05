@@ -17,8 +17,7 @@ import requirementsSource from '../requirements.txt?raw';
 import { RingPreview } from './components/RingPreview';
 import { analyzeAudioFile, createDemoTrackWav, type AudioAnalysis } from './lib/audioAnalyzer';
 import {
-  buildMaidataFromGeminiCharts,
-  generateDspPreviewPackage,
+  generateChartPackage,
   type DifficultyKey,
   type GeneratedChartResult,
 } from './lib/chartGenerator';
@@ -27,24 +26,15 @@ import { buildZipBlob, createDefaultBgPngBytes } from './lib/zipBuilder';
 type WorkspaceTab = 'studio' | 'python';
 
 const DIFFICULTIES: { key: DifficultyKey; label: string; level: number; rule: string }[] = [
-  { key: 'basic', label: 'Basic', level: 4, rule: '단순 Tap 위주, 아주 가끔 짧은 Hold (&lv_2=4)' },
-  { key: 'advanced', label: 'Advanced', level: 7, rule: '기본 Hold + 기본 Slide(-, ^, >) 도입 (&lv_3=7)' },
-  { key: 'expert', label: 'Expert', level: 9, rule: '복합 리듬, 다채로운 Slide, Break/EX (&lv_4=9)' },
-  { key: 'master', label: 'Master', level: 13, rule: '고밀도 스트림, 입체 Slide/분기(*), bx/Touch (&lv_5=13)' },
+  { key: 'basic', label: 'Basic', level: 4, rule: '단순 Tap + 짧은 Hold 위주, 큰 전환점에만 0~1회 C 터치 (&lv_2=4)' },
+  { key: 'advanced', label: 'Advanced', level: 7, rule: 'Tap/Hold 중심, 마디 전환점에만 최소 Slide·터치 배치 (&lv_3=7)' },
+  { key: 'expert', label: 'Expert', level: 9, rule: '16비트 세분화, 다채로운 Slide + 훅 포인트 터치·지속음 터치 홀드 (&lv_4=9)' },
+  { key: 'master', label: 'Master', level: 13, rule: '스타 분기(*)·곡선 Slide + 반대편 터치/탭 연계, 지속음 터치 홀드 (&lv_5=13)' },
 ];
 
 function sanitizeFilename(name: string): string {
   const cleaned = name.replace(/[^\w\s-]/g, '').trim().replace(/[-\s]+/g, '_');
   return cleaned || 'maimai_custom_chart';
-}
-
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
 }
 
 export default function App() {
@@ -61,7 +51,6 @@ export default function App() {
   const [bgFile, setBgFile] = useState<{ name: string; bytes: Uint8Array; url: string } | null>(null);
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string>('');
   const [errors, setErrors] = useState<string[]>([]);
   const [analysis, setAnalysis] = useState<AudioAnalysis | null>(null);
   const [chartResult, setChartResult] = useState<GeneratedChartResult | null>(null);
@@ -144,10 +133,10 @@ export default function App() {
 
     const analyzed = await analyzeAudioFile(wavBuffer);
     setAnalysis(analyzed);
-    setChartResult(generateDspPreviewPackage('Synthesized Beat 128', 'DSP Studio', analyzed));
+    setChartResult(generateChartPackage('Synthesized Beat 128', 'DSP Studio', analyzed));
   };
 
-  const runGeneration = async (useGemini: boolean) => {
+  const handleGenerate = async () => {
     const missing: string[] = [];
     if (!trackFile) missing.push('음악 파일(track.mp3)을 업로드해주세요.');
     if (!bgFile) missing.push('배경 이미지(bg.png)를 업로드해주세요.');
@@ -171,62 +160,14 @@ export default function App() {
     }
 
     try {
-      setStatusMessage('1/2 오디오 BPM · 첫 박자 오프셋 · 하이라이트/변곡점 분석 중...');
       const analyzed = await analyzeAudioFile(trackFile.bytes.slice().buffer);
       setAnalysis(analyzed);
-
-      if (useGemini) {
-        setStatusMessage('2/2 Gemini API로 심화 패턴(Hold/Slide/Break/EX) 채보 생성 중...');
-        // Include audio inlineData when <= 12MB for responsive browser->server transfer
-        const audioBase64 =
-          trackFile.bytes.byteLength <= 12 * 1024 * 1024 ? uint8ToBase64(trackFile.bytes) : undefined;
-
-        const resp = await fetch('/api/generate-chart', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: title.trim(),
-            artist: artist.trim(),
-            bpm: analyzed.bpm,
-            firstBeatTime: analyzed.firstBeatTime,
-            duration: analyzed.duration,
-            highlightWindows: analyzed.highlightWindows,
-            inflectionTimes: analyzed.inflectionTimes,
-            onsetTimes: analyzed.onsetTimes,
-            audioBase64,
-            audioMimeType: trackFile.mimeType,
-          }),
-        });
-
-        const payload = (await resp.json()) as {
-          error?: string;
-          inote_2?: string;
-          inote_3?: string;
-          inote_4?: string;
-          inote_5?: string;
-        };
-
-        if (!resp.ok) {
-          throw new Error(payload.error || `Server returned ${resp.status}`);
-        }
-
-        setChartResult(
-          buildMaidataFromGeminiCharts(title, artist, analyzed, {
-            inote_2: String(payload.inote_2 ?? ''),
-            inote_3: String(payload.inote_3 ?? ''),
-            inote_4: String(payload.inote_4 ?? ''),
-            inote_5: String(payload.inote_5 ?? ''),
-          })
-        );
-      } else {
-        setChartResult(generateDspPreviewPackage(title, artist, analyzed));
-      }
+      setChartResult(generateChartPackage(title, artist, analyzed));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setErrors([msg]);
+      setErrors([`오디오 분석 중 오류가 발생했습니다: ${msg}`]);
     } finally {
       setIsAnalyzing(false);
-      setStatusMessage('');
     }
   };
 
@@ -354,19 +295,17 @@ export default function App() {
       </header>
 
       <main className="max-w-[1280px] mx-auto px-6 py-8">
-        {/* Intro + Mode Switch */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-8 border-b border-slate-200">
           <div className="max-w-2xl">
             <p className="text-xs font-medium text-slate-500 mb-2">
-              librosa Audio Analysis · Gemini Files API · Simai Hold / Slide / Break / EX
+              Zero External APIs · Pure librosa / DSP Signal Analysis · Touch &amp; Slide Charting
             </p>
             <h1 className="text-3xl font-bold tracking-tight text-slate-900 text-balance">
-              Gemini + librosa maimai 커스텀 채보 생성기
+              librosa &amp; Streamlit maimai 커스텀 채보 생성기
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              업그레이드된 <code className="font-mono text-slate-800">app.py</code>는
-              librosa로 BPM·오프셋·하이라이트·변곡점을 추출한 뒤 Gemini Files API를 통해
-              홀드·슬라이드·브레이크·익스·동시치기가 풍부한 4개 난이도 채보를 생성합니다.
+              외부 API 없이 오디오의 BPM·오프셋·하이라이트·전환점·보컬/스네어 훅·지속음 구간을 분석하여
+              절제된 터치·지속음 터치 홀드·다양한 궤도 슬라이드가 조화된 4개 난이도 채보를 생성합니다.
             </p>
           </div>
 
@@ -386,7 +325,7 @@ export default function App() {
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Interactive Studio
+              Interactive DSP Studio
             </button>
             <button
               type="button"
@@ -413,7 +352,7 @@ export default function App() {
               >
                 <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
                 <div className="text-sm text-red-800 space-y-1">
-                  <p className="font-semibold">오류 또는 누락된 입력이 있습니다</p>
+                  <p className="font-semibold">입력 확인이 필요합니다</p>
                   <ul className="list-disc pl-4 space-y-0.5">
                     {errors.map((err, i) => (
                       <li key={i}>{err}</li>
@@ -424,7 +363,6 @@ export default function App() {
             )}
 
             <div id="inputs" className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-              {/* Left Panel */}
               <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-6">
                 <div className="flex items-center justify-between gap-4">
                   <h2 className="text-base font-semibold text-slate-900">
@@ -525,7 +463,7 @@ export default function App() {
                 </div>
 
                 <div className="pt-2 border-t border-slate-200 space-y-2">
-                  <p className="text-xs font-semibold text-slate-700">난이도별 노트 다양성 설계</p>
+                  <p className="text-xs font-semibold text-slate-700">난이도별 노트 · 터치 알고리즘 설계</p>
                   <div className="divide-y divide-slate-100 text-xs">
                     {DIFFICULTIES.map((d) => (
                       <div key={d.key} className="py-2 flex items-baseline justify-between gap-4">
@@ -538,39 +476,28 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="space-y-2.5 pt-2">
+                <div className="flex flex-col sm:flex-row gap-3 pt-2">
                   <button
                     type="button"
                     disabled={isAnalyzing}
-                    onClick={() => runGeneration(true)}
-                    className="w-full px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={handleGenerate}
+                    className="flex-1 px-4 py-2.5 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    {isAnalyzing ? statusMessage || '생성 중...' : 'Gemini AI 심화 채보 생성'}
+                    {isAnalyzing ? '오디오 분석 중...' : '오디오 분석 및 채보 생성'}
                   </button>
-                  <div className="flex flex-col sm:flex-row gap-2.5">
+                  {chartResult && (
                     <button
                       type="button"
-                      disabled={isAnalyzing}
-                      onClick={() => runGeneration(false)}
-                      className="flex-1 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-300 rounded-lg hover:bg-slate-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      onClick={handleDownloadZip}
+                      className="px-4 py-2.5 text-sm font-semibold text-slate-900 bg-slate-100 border border-slate-300 rounded-lg hover:bg-slate-200 transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      로컬 DSP 빠른 미리보기
+                      <Download className="w-4 h-4" />
+                      패키지 (.zip)
                     </button>
-                    {chartResult && (
-                      <button
-                        type="button"
-                        onClick={handleDownloadZip}
-                        className="flex-1 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        패키지 (.zip) 다운로드
-                      </button>
-                    )}
-                  </div>
+                  )}
                 </div>
               </section>
 
-              {/* Right Panel */}
               <section
                 id="preview"
                 className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-6"
@@ -598,7 +525,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Audio Metrics Strip */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 border border-slate-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-200 bg-slate-50/50">
                   <div className="p-3.5">
                     <div className="text-xs text-slate-500">추출 BPM</div>
@@ -619,21 +545,21 @@ export default function App() {
                     </div>
                   </div>
                   <div className="p-3.5">
-                    <div className="text-xs text-slate-500">변곡점 감지</div>
+                    <div className="text-xs text-slate-500">보컬/스네어 훅</div>
                     <div className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900">
-                      {analysis ? analysis.inflectionTimes.length : '—'}
+                      {analysis ? analysis.hookAccentTimes.length : '—'}
                     </div>
                   </div>
                 </div>
 
-                {/* Note Diversity Breakdown for Active Difficulty */}
                 {activeChart && (
                   <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 font-mono tabular-nums">
                     <span className="font-sans font-semibold text-slate-800">
                       {activeChart.label} Lv.{activeChart.level} 구성
                     </span>
                     <span>
-                      배치 {activeChart.stats.totalBeats} · Hold {activeChart.stats.holds} · Slide{' '}
+                      배치 {activeChart.stats.totalBeats} · Touch {activeChart.stats.touches} (Hold{' '}
+                      {activeChart.stats.touchHolds}) · Hold {activeChart.stats.holds} · Slide{' '}
                       {activeChart.stats.slides} · Break {activeChart.stats.breaks} · EX{' '}
                       {activeChart.stats.ex} · Each {activeChart.stats.each}
                     </span>
@@ -716,7 +642,7 @@ export default function App() {
                 ) : (
                   <div className="py-16 px-6 text-center border border-dashed border-slate-200 rounded-lg bg-slate-50/50 space-y-3">
                     <p className="text-sm font-medium text-slate-700">
-                      음원과 이미지를 업로드하고 Gemini AI 채보 생성을 실행하면 8버튼 링 프리뷰가 표시됩니다.
+                      음원과 이미지를 업로드하고 채보 생성을 실행하면 8버튼 + 터치 센서 링 프리뷰가 표시됩니다.
                     </p>
                     <p className="text-xs text-slate-500">
                       &ldquo;128 BPM 데모 트랙 불러오기&rdquo;를 클릭하면 즉시 테스트용 음원과 이미지를 생성해 확인할 수 있습니다.
@@ -764,11 +690,11 @@ export default function App() {
             <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">
                 <h2 className="text-base font-semibold text-slate-900">
-                  업그레이드된 Python Streamlit 실행 안내
+                  로컬 Python Streamlit 실행 안내 (API 키 불필요)
                 </h2>
                 <p className="text-sm text-slate-600">
-                  <code className="font-mono text-slate-900">GEMINI_API_KEY</code> 환경 변수를 설정한 뒤 아래 명령어로{' '}
-                  <code className="font-mono text-slate-900">app.py</code>를 실행하세요.
+                  외부 API 없이 <code className="font-mono text-slate-900">librosa</code>만으로 동작하는{' '}
+                  <code className="font-mono text-slate-900">app.py</code>를 아래 명령어로 바로 실행할 수 있습니다.
                 </p>
               </div>
               <pre className="px-4 py-2.5 bg-slate-900 text-slate-100 rounded-lg text-xs font-mono whitespace-nowrap shrink-0">

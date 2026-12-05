@@ -2,5 +2,5 @@
   "name": "maimai Chart Studio",
   "description": "Algorithmic maimai custom chart (maidata.txt) and ZIP package generator powered by librosa audio analysis and Streamlit.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

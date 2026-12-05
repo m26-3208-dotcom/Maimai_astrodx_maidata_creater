@@ -1,46 +1,37 @@
 import io
-import json
 import os
 import re
 import tempfile
-import time
 import zipfile
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import librosa
 import numpy as np
 import streamlit as st
-from google import genai
-from google.genai import types
 
 
 # ---------------------------------------------------------------------------
 # Page Configuration
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="maimai Custom Chart Generator (Gemini + librosa)",
+    page_title="maimai Custom Chart Generator (librosa)",
     page_icon="🎵",
     layout="wide",
 )
 
-GEMINI_MODEL = "gemini-4-hydrogen"
-
 
 # ---------------------------------------------------------------------------
-# Audio Analysis (librosa + numpy)
+# Audio Analysis (librosa + numpy: hooks, sustained pads/vocals, transitions)
 # ---------------------------------------------------------------------------
 def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
     """
     Analyze uploaded MP3 bytes using librosa to extract:
-    - bpm: estimated tempo in BPM
-    - first_beat_time: timestamp (sec) of the first detected beat
-    - duration: total duration (sec)
-    - beat_times: detected beat timestamps (sec)
-    - onset_times: detected onset timestamps (sec)
-    - onset_strengths: normalized strength (0..1) per onset
-    - highlight_windows: high-energy highlight time ranges (start, end)
-    - inflection_times: timestamps where rhythm/energy shifts markedly
-    - section_summary: per-8-second energy & onset density summary for Gemini
+    - bpm, first_beat_time, duration, beat_times, onset_times, onset_strengths
+    - highlight_windows: high-energy climax windows
+    - inflection_times: major structural transitions / pre-highlight breaks
+    - hook_accent_times: sparse, high-salience vocal/snare hook points (>= 3.2s spacing)
+    - sustained_times: sustained vocal/synth long-note moments (low flux + steady RMS)
+    - slide_anchor_times: bass/string/phrase transition timestamps suited for Slide starts
     """
     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
         tmp_file.write(audio_bytes)
@@ -56,6 +47,7 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
 
         onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length)
         rms = librosa.feature.rms(y=y, hop_length=hop_length)[0]
+        centroid = librosa.feature.spectral_centroid(y=y, sr=sr, hop_length=hop_length)[0]
 
         tempo, beat_frames = librosa.beat.beat_track(
             onset_envelope=onset_env, sr=sr, hop_length=hop_length
@@ -88,27 +80,54 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
         )
         onset_times = librosa.frames_to_time(onset_frames, sr=sr, hop_length=hop_length)
 
+        rms_max = float(np.max(rms)) if len(rms) > 0 and float(np.max(rms)) > 0 else 1.0
+        rms_norm = rms / rms_max
+
         if len(onset_frames) > 0:
-            raw_strengths = onset_env[np.clip(onset_frames, 0, len(onset_env) - 1)]
+            clipped_frames = np.clip(onset_frames, 0, len(onset_env) - 1)
+            raw_strengths = onset_env[clipped_frames]
             max_strength = float(np.max(raw_strengths)) if len(raw_strengths) > 0 else 1.0
             if max_strength <= 0.0:
                 max_strength = 1.0
             onset_strengths = raw_strengths / max_strength
+
+            # 1) Sparse high-salience vocal / snare hook points (min 3.2s gap -> no Touch spam!)
+            c_clipped = centroid[np.clip(onset_frames, 0, len(centroid) - 1)]
+            centroid_high = float(np.percentile(centroid, 72)) if len(centroid) > 0 else 2400.0
+            hook_candidates = [
+                (float(t), float(s))
+                for t, s, c in zip(onset_times, onset_strengths, c_clipped)
+                if s >= 0.62 and c >= centroid_high
+            ]
+            hook_accent_times: List[float] = []
+            for t, _ in hook_candidates:
+                if not hook_accent_times or (t - hook_accent_times[-1]) >= 3.2:
+                    hook_accent_times.append(t)
+
+            # 2) Sustained vocal/synth long-note moments (strong onset followed by >= 0.75s calm RMS)
+            sustained_times: List[float] = []
+            for idx_o, t in enumerate(onset_times):
+                next_t = float(onset_times[idx_o + 1]) if idx_o + 1 < len(onset_times) else duration
+                if next_t - float(t) >= 0.75:
+                    f_idx = min(len(rms_norm) - 1, int(onset_frames[idx_o]))
+                    if rms_norm[f_idx] >= 0.30 and (not sustained_times or float(t) - sustained_times[-1] >= 4.0):
+                        sustained_times.append(float(t))
         else:
             onset_times = beat_times.copy()
             onset_strengths = np.ones_like(onset_times, dtype=float)
+            hook_accent_times = []
+            sustained_times = []
 
-        # Segment analysis (8-second windows) to detect highlights & inflection points
+        # 8-second segment analysis for highlights and structural inflections
         window_sec = 8.0
         section_summary: List[Dict[str, Any]] = []
         rms_times = librosa.frames_to_time(np.arange(len(rms)), sr=sr, hop_length=hop_length)
-        rms_max = float(np.max(rms)) if len(rms) > 0 and float(np.max(rms)) > 0 else 1.0
 
         t_cursor = 0.0
         while t_cursor < duration:
             t_end = min(duration, t_cursor + window_sec)
             rms_mask = (rms_times >= t_cursor) & (rms_times < t_end)
-            avg_energy = float(np.mean(rms[rms_mask]) / rms_max) if np.any(rms_mask) else 0.0
+            avg_energy = float(np.mean(rms_norm[rms_mask])) if np.any(rms_mask) else 0.0
             onset_mask = (onset_times >= t_cursor) & (onset_times < t_end)
             onset_count = int(np.sum(onset_mask))
             section_summary.append(
@@ -129,7 +148,6 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
             if s["energy"] >= energy_threshold and s["energy"] > 0.25
         ]
 
-        # Detect sudden energy/rhythm inflections (drops, chorus entries, fills)
         inflection_times: List[float] = []
         for idx in range(1, len(section_summary)):
             prev_e = section_summary[idx - 1]["energy"]
@@ -138,6 +156,14 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
             curr_o = section_summary[idx]["onsets"]
             if (curr_e - prev_e >= 0.14) or (curr_o - prev_o >= 8):
                 inflection_times.append(section_summary[idx]["start"])
+
+        # 3) Slide anchor points: 2-bar/4-bar phrase transitions & sustained bass/string beats
+        slide_anchor_times: List[float] = []
+        for b_idx, bt in enumerate(beat_times):
+            if b_idx % 8 == 0:
+                slide_anchor_times.append(float(bt))
+        for st_t in sustained_times:
+            slide_anchor_times.append(st_t)
 
         return {
             "bpm": round(bpm_val, 2),
@@ -148,7 +174,9 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
             "onset_strengths": onset_strengths,
             "highlight_windows": highlight_windows,
             "inflection_times": inflection_times,
-            "section_summary": section_summary,
+            "hook_accent_times": hook_accent_times,
+            "sustained_times": sustained_times,
+            "slide_anchor_times": slide_anchor_times,
         }
     finally:
         if os.path.exists(tmp_path):
@@ -156,219 +184,527 @@ def analyze_audio(audio_bytes: bytes) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Prompt Engineering & Files API Chart Generation
+# Professional maimai Simai Chart Generator
 # ---------------------------------------------------------------------------
-SIMAI_SYSTEM_INSTRUCTION = """
-당신은 아케이드 리듬게임 maimai(Simai 포맷) 최상위권 커스텀 채보 제작자(Charter)입니다.
-반드시 유효한 Simai 문법만 사용하여 음악의 박자, 하이라이트, 드럼/멜로디 변곡점에 완벽히 어울리는 4개 난이도 채보를 작성해야 합니다.
-
-[Simai 필수 문법 레퍼런스]
-- 모든 채보는 반드시 `(BPM){분할수}`로 시작하고 마지막은 `E`로 끝납니다.
-- 쉼표 `,` 하나가 `{분할수}` 기준 1스텝을 진행합니다. (예: `{4}`는 4분음표 1박자, `{8}`은 8분음표 반박자, `{16}`은 16분음표)
-- 곡 중간에 박자 밀도를 바꾸려면 `{8}`, `{16}`, `{24}`, `{4}` 등을 자유롭게 전환할 수 있습니다.
-- 기본 버튼 번호는 원형 링 시계방향 `1`~`8`입니다.
-
-[적극 활용할 maimai 특수 노트 구문]
-1. 일반 탭 (Tap): `1`, `4`, `8`
-2. 홀드 (Hold): `1h[4:1]`, `2h[8:3]`, `6h[16:4]` (버튼번호 + `h[분할:지속스텝]`)
-3. 슬라이드 (Slide & 다양한 궤도 패스):
-   - 직선: `1-5[4:1]`, `3-7[8:2]`
-   - 외곽 원호: `1>5[4:1]` (시계), `1<5[4:1]` (반시계)
-   - 커브: `1^4[8:2]`
-   - V자 / 중심 굴절: `1v5[4:1]`, `1V35[4:2]`
-   - P / Q 루프: `1p5[4:2]`, `1q5[4:2]`, `1pp4[4:2]`, `1qq4[4:2]`
-   - 번개 / 부채꼴: `1s5[4:1]`, `1z5[4:1]`, `1w5[4:2]`
-   - 연속 연결 슬라이드: `1-4-7[4:2]`
-   - 분기 슬라이드(1개 별에서 2갈래): `1-5[8:2]*-3[8:2]`
-   - 동시 슬라이드 / 슬라이드+탭 조합: `1-5[8:2]/2-6[8:2]`, `1-5[8:2]/3`
-4. 브레이크 (Break): `1b`, `5b`, `1b/5b`, `1b-5[4:1]` (강렬한 악센트, 드롭, 심벌 크래시)
-5. 익스 (EX): `1x`, `4x`, `1x/5x`, `2xh[8:2]`, `1bx` (브레이크+익스)
-6. 동시치기 (Each): `1/5`, `2/6`, `1/3/5`, `1x/5x`
-7. 터치 노트 (Touch): `C`, `B1`, `E5` (Master/Expert의 입체적 공간 연출)
-
-[절대 금지 사항]
-- 단순 탭(`1,2,3,4...`)만 길게 나열하는 단조로운 패턴을 생성하지 마세요.
-- JSON 외의 마크다운 코드블록(```)이나 설명 문장을 절대 출력하지 마세요.
-- 각 난이도의 채보 길이는 제공된 곡 전체 길이와 BPM에 맞춘 마디 수를 충실히 채워야 합니다.
-""".strip()
+def _time_to_step(timestamp: float, first_beat: float, bpm: float, division: int) -> int:
+    steps_per_beat = division / 4.0
+    beats_elapsed = (timestamp - first_beat) * (bpm / 60.0)
+    return int(round(beats_elapsed * steps_per_beat))
 
 
-def build_gemini_chart_prompt(title: str, artist: str, analysis: Dict[str, Any]) -> str:
+def _step_to_time(step: int, first_beat: float, bpm: float, division: int) -> float:
+    steps_per_beat = division / 4.0
+    return first_beat + (step / steps_per_beat) * (60.0 / bpm)
+
+
+def _step_ring_button(current: int, step_delta: int = 1) -> int:
+    return ((current - 1 + step_delta) % 8) + 1
+
+
+def _opposite_button(btn: int) -> int:
+    return _step_ring_button(btn, 4)
+
+
+def _is_in_highlight(timestamp: float, highlights: List[Tuple[float, float]]) -> bool:
+    return any(start <= timestamp <= end for start, end in highlights)
+
+
+def _is_near_any(timestamp: float, targets: List[float], tolerance: float = 0.25) -> bool:
+    return any(abs(timestamp - t) <= tolerance for t in targets)
+
+
+def _build_simai_body(
+    bpm: float,
+    division: int,
+    total_steps: int,
+    slot_notes: Dict[int, str],
+) -> str:
+    lines: List[str] = [f"({bpm:.2f}){{{division}}}"]
+    current_measure: List[str] = []
+
+    for step in range(total_steps + 1):
+        note = slot_notes.get(step, "")
+        current_measure.append(f"{note},")
+        if len(current_measure) == division:
+            lines.append("".join(current_measure))
+            current_measure = []
+
+    if current_measure:
+        lines.append("".join(current_measure))
+
+    lines.append("E")
+    return "\n".join(lines)
+
+
+def _compose_varied_slide(
+    start_btn: int,
+    variant_idx: int,
+    duration_tag: str,
+    allow_advanced_shapes: bool = True,
+    allow_star_split: bool = False,
+) -> Tuple[str, int]:
+    """
+    Compose varied Simai Slide notations avoiding repetitive straight lines or single directions.
+    Returns (simai_slide_token, recommended_next_button).
+    """
+    cw = (variant_idx % 2) == 0
+    step_dir = 1 if cw else -1
+
+    if not allow_advanced_shapes:
+        # Advanced tier: alternate straight (-), curve (^), and outer arc (> / <)
+        mode = variant_idx % 4
+        if mode == 0:
+            end_btn = _step_ring_button(start_btn, 4)
+            return f"{start_btn}-{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+        if mode == 1:
+            end_btn = _step_ring_button(start_btn, 3 * step_dir)
+            return f"{start_btn}^{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+        if mode == 2:
+            end_btn = _step_ring_button(start_btn, 4)
+            arc = ">" if cw else "<"
+            return f"{start_btn}{arc}{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+        end_btn = _step_ring_button(start_btn, 2 * step_dir)
+        return f"{start_btn}v{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+
+    # Expert / Master: rich alternation of ^, v, <, >, s, z, p, q, pp, qq, V, and star-splits (*)
+    if allow_star_split and variant_idx % 5 == 0:
+        # Star-note branching: one star splits into two paths across the screen
+        end_a = _step_ring_button(start_btn, 4)
+        end_b = _step_ring_button(start_btn, 2 * step_dir)
+        arc = ">" if cw else "<"
+        return (
+            f"{start_btn}-{end_a}{duration_tag}*{arc}{end_b}{duration_tag}",
+            _step_ring_button(end_a, step_dir),
+        )
+
+    if allow_star_split and variant_idx % 7 == 0:
+        # Chained 3-point sweep across screen
+        mid_btn = _step_ring_button(start_btn, 3 * step_dir)
+        end_btn = _step_ring_button(start_btn, 6 * step_dir)
+        return f"{start_btn}-{mid_btn}>{end_btn}[4:2]", _step_ring_button(end_btn, step_dir)
+
+    shape_cycle = variant_idx % 9
+    if shape_cycle == 0:
+        end_btn = _step_ring_button(start_btn, 4)
+        return f"{start_btn}s{end_btn}{duration_tag}", _step_ring_button(end_btn, 1)
+    if shape_cycle == 1:
+        end_btn = _step_ring_button(start_btn, 4)
+        return f"{start_btn}z{end_btn}{duration_tag}", _step_ring_button(end_btn, -1)
+    if shape_cycle == 2:
+        end_btn = _step_ring_button(start_btn, 3 * step_dir)
+        return f"{start_btn}p{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 3:
+        end_btn = _step_ring_button(start_btn, 3 * step_dir)
+        return f"{start_btn}q{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 4:
+        mid_btn = _step_ring_button(start_btn, 2 * step_dir)
+        end_btn = _step_ring_button(start_btn, 4)
+        return f"{start_btn}V{mid_btn}{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 5:
+        end_btn = _step_ring_button(start_btn, 4)
+        arc = ">" if cw else "<"
+        return f"{start_btn}{arc}{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+    if shape_cycle == 6:
+        end_btn = _step_ring_button(start_btn, 2 * step_dir)
+        return f"{start_btn}pp{end_btn}{duration_tag}", _step_ring_button(end_btn, 1)
+    if shape_cycle == 7:
+        end_btn = _step_ring_button(start_btn, 2 * step_dir)
+        return f"{start_btn}qq{end_btn}{duration_tag}", _step_ring_button(end_btn, -1)
+
+    end_btn = _step_ring_button(start_btn, 3 * step_dir)
+    return f"{start_btn}^{end_btn}{duration_tag}", _step_ring_button(end_btn, step_dir)
+
+
+def generate_basic_chart(analysis: Dict[str, Any]) -> str:
+    """
+    Basic (Level 4):
+    - Predominantly simple Tap notes + occasional short Hold (`1h[4:1]`).
+    - Touch note (`C`) appears at most once at the biggest transition/highlight entry. No Slides.
+    """
     bpm = float(analysis["bpm"])
-    offset = float(analysis["first_beat_time"])
+    first_beat = float(analysis["first_beat_time"])
     duration = float(analysis["duration"])
-    beats_per_song = max(8, int(round((duration - offset) * (bpm / 60.0))))
-    measures = max(4, int(round(beats_per_song / 4.0)))
+    beat_times = np.asarray(analysis["beat_times"], dtype=float)
+    inflections = analysis.get("inflection_times", [])
 
+    division = 4
+    min_step_gap = 2 if bpm >= 135.0 else 1
+    total_steps = max(4, _time_to_step(duration, first_beat, bpm, division))
+
+    slot_notes: Dict[int, str] = {}
+    last_step = -min_step_gap
+    btn = 1
+    target_touch_step = (
+        _time_to_step(inflections[0], first_beat, bpm, division)
+        if inflections
+        else total_steps // 2
+    )
+    touch_used = 0
+
+    for idx, t in enumerate(beat_times):
+        if t < first_beat - 0.05:
+            continue
+        step = _time_to_step(float(t), first_beat, bpm, division)
+        if step < 0 or step > total_steps or step - last_step < min_step_gap:
+            continue
+
+        if touch_used < 1 and abs(step - target_touch_step) <= 1:
+            slot_notes[step] = "C"
+            touch_used += 1
+        elif idx > 0 and idx % 10 == 0 and step + 2 <= total_steps:
+            slot_notes[step] = f"{btn}h[4:1]"
+            btn = _step_ring_button(btn, 2)
+        else:
+            slot_notes[step] = str(btn)
+            btn = _step_ring_button(btn, 1 if (step % 4 != 0) else 2)
+
+        last_step = step
+
+    return _build_simai_body(bpm, division, total_steps, slot_notes)
+
+
+def generate_advanced_chart(analysis: Dict[str, Any]) -> str:
+    """
+    Advanced (Level 7):
+    - Built primarily on Taps and simple Holds (`1h[8:2]`, `1h[4:1]`).
+    - Slides and Touch notes (`C`, `B1`, `D5`) are placed minimally ONLY at major
+      measure transitions / structural inflection points (never spammed!).
+    """
+    bpm = float(analysis["bpm"])
+    first_beat = float(analysis["first_beat_time"])
+    duration = float(analysis["duration"])
+    beat_times = np.asarray(analysis["beat_times"], dtype=float)
+    onset_times = np.asarray(analysis["onset_times"], dtype=float)
+    onset_strengths = np.asarray(analysis["onset_strengths"], dtype=float)
+    inflections = analysis.get("inflection_times", [])
+    sustained = analysis.get("sustained_times", [])
+
+    division = 8
+    total_steps = max(8, _time_to_step(duration, first_beat, bpm, division))
+
+    step_energy: Dict[int, float] = {}
+    for t in beat_times:
+        if t < first_beat - 0.05:
+            continue
+        s = _time_to_step(float(t), first_beat, bpm, division)
+        if 0 <= s <= total_steps:
+            step_energy[s] = max(step_energy.get(s, 0.0), 0.9)
+
+    for t, strength in zip(onset_times, onset_strengths):
+        if t < first_beat - 0.05 or strength < 0.48:
+            continue
+        s = _time_to_step(float(t), first_beat, bpm, division)
+        if 0 <= s <= total_steps:
+            step_energy[s] = max(step_energy.get(s, 0.0), float(strength))
+
+    sorted_steps = sorted(step_energy.keys())
+    slot_notes: Dict[int, str] = {}
+    adv_touches = ["C", "B1", "D5", "E3"]
+    last_step = -2
+    last_touch_step = -32
+    last_slide_step = -24
+    slide_variant = 0
+    touch_variant = 0
+    btn = 1
+
+    for idx, step in enumerate(sorted_steps):
+        if step - last_step < 1:
+            continue
+        if step - last_step == 1 and (idx % 3 == 0):
+            continue
+
+        t_sec = _step_to_time(step, first_beat, bpm, division)
+        at_major_transition = _is_near_any(t_sec, inflections, 0.35) or (step > 0 and step % 64 == 0)
+        at_sustained = _is_near_any(t_sec, sustained, 0.25)
+        energy = step_energy[step]
+
+        # Minimal Touch strictly at major section transitions (min 4 measures apart)
+        if at_major_transition and (step - last_touch_step >= 32):
+            slot_notes[step] = adv_touches[touch_variant % len(adv_touches)]
+            touch_variant += 1
+            last_touch_step = step
+            btn = _step_ring_button(btn, 1)
+        # Minimal Slide only at major 4-bar/8-bar phrase turns or sustained bass notes
+        elif (at_major_transition or at_sustained or (step > 0 and step % 32 == 0)) and (
+            step - last_slide_step >= 24
+        ):
+            slide_tok, next_btn = _compose_varied_slide(
+                btn, slide_variant, "[4:1]", allow_advanced_shapes=False
+            )
+            slot_notes[step] = slide_tok
+            slide_variant += 1
+            last_slide_step = step
+            btn = next_btn
+        elif at_sustained or idx % 8 == 0:
+            slot_notes[step] = f"{btn}h[8:2]"
+            btn = _step_ring_button(btn, 2)
+        elif energy >= 0.92 and (step % 8 == 0):
+            opp = _opposite_button(btn)
+            slot_notes[step] = f"{btn}/{opp}"
+            btn = _step_ring_button(btn, 1)
+        else:
+            slot_notes[step] = str(btn)
+            btn = _step_ring_button(btn, 1 if idx % 5 != 0 else -1)
+
+        last_step = step
+
+    return _build_simai_body(bpm, division, total_steps, slot_notes)
+
+
+def generate_expert_chart(analysis: Dict[str, Any]) -> str:
+    """
+    Expert (Level 9):
+    - 16th-note rhythmic phrasing with interlocking Tap-Hold-Slide-Touch combos.
+    - Touch notes ONLY on high-salience vocal/snare hooks and pre-highlight transitions (>= 16-beat gap).
+    - Touch Holds placed specifically on sustained vocal/synth long-note moments.
+    - Varied Slide curves (^, v, <, >, s, z, p, q) synced to bass/string/beat transitions.
+    """
+    bpm = float(analysis["bpm"])
+    first_beat = float(analysis["first_beat_time"])
+    duration = float(analysis["duration"])
+    beat_times = np.asarray(analysis["beat_times"], dtype=float)
+    onset_times = np.asarray(analysis["onset_times"], dtype=float)
+    onset_strengths = np.asarray(analysis["onset_strengths"], dtype=float)
     highlights = analysis.get("highlight_windows", [])
     inflections = analysis.get("inflection_times", [])
-    sections = analysis.get("section_summary", [])
+    hooks = analysis.get("hook_accent_times", [])
+    sustained = analysis.get("sustained_times", [])
+    slide_anchors = analysis.get("slide_anchor_times", [])
 
-    highlight_str = (
-        ", ".join(f"{s:.1f}s~{e:.1f}s" for s, e in highlights)
-        if highlights
-        else "중후반 클라이맥스 구간"
-    )
-    inflection_str = (
-        ", ".join(f"{t:.1f}s" for t in inflections)
-        if inflections
-        else "마디 전환 및 드럼 필인 구간"
-    )
-    section_lines = "\n".join(
-        f"  - {s['start']:.1f}s~{s['end']:.1f}s: 에너지={s['energy']:.2f}, 온셋수={s['onsets']}"
-        for s in sections[:24]
-    )
+    division = 16
+    total_steps = max(16, _time_to_step(duration, first_beat, bpm, division))
 
-    sample_onsets = [round(float(t), 3) for t in analysis["onset_times"][:45]]
+    step_energy: Dict[int, float] = {}
+    for t in beat_times:
+        if t < first_beat - 0.05:
+            continue
+        s = _time_to_step(float(t), first_beat, bpm, division)
+        if 0 <= s <= total_steps:
+            step_energy[s] = max(step_energy.get(s, 0.0), 0.78)
 
-    return f"""
-첨부된 오디오 파일과 librosa 음향 분석 데이터를 바탕으로 아래 곡의 maimai 커스텀 채보 4종을 생성해주세요.
+    for t, strength in zip(onset_times, onset_strengths):
+        if t < first_beat - 0.05 or strength < 0.25:
+            continue
+        s = _time_to_step(float(t), first_beat, bpm, division)
+        if 0 <= s <= total_steps:
+            step_energy[s] = max(step_energy.get(s, 0.0), float(strength))
 
-[곡 메타데이터 및 오디오 분석]
-- 곡 제목: {title.strip()}
-- 아티스트: {artist.strip()}
-- BPM: {bpm:.2f}
-- 첫 박자 오프셋(&first / &offset): {offset:.3f} 초
-- 전체 길이: {duration:.2f} 초 (약 {beats_per_song}박자 / 약 {measures}마디)
-- 하이라이트(고에너지 클라이맥스) 구간: {highlight_str}
-- 박자/에너지 변곡점(드롭·필인 진입 시점): {inflection_str}
-- 구간별 에너지 및 온셋 분포:
-{section_lines}
-- 초반 주요 온셋 타임스탬프(초): {sample_onsets}
+    sorted_steps = sorted(step_energy.keys())
+    slot_notes: Dict[int, str] = {}
+    exp_touches = ["C", "D2", "E5", "B1", "Cf", "D6"]
+    last_step = -4
+    last_touch_step = -24  # Enforce >= 1.5 measures between Touch placements (no spam)
+    last_slide_step = -16
+    slide_variant = 0
+    touch_variant = 0
+    btn = 1
+    direction = 1
 
-[난이도별 필수 설계 지침 — 반드시 밀도와 노트 구성을 명확히 차별화할 것]
+    for idx, step in enumerate(sorted_steps):
+        t_sec = _step_to_time(step, first_beat, bpm, division)
+        in_highlight = _is_in_highlight(t_sec, highlights)
+        at_inflection = _is_near_any(t_sec, inflections, 0.35)
+        at_hook = _is_near_any(t_sec, hooks, 0.12)
+        at_sustained = _is_near_any(t_sec, sustained, 0.20)
+        at_slide_anchor = _is_near_any(t_sec, slide_anchors, 0.16)
 
-1. `inote_2` — Basic (레벨 4):
-   - `{{4}}` 분할 중심, 1박 또는 2박 간격의 읽기 쉬운 단순 탭(`1`~`8`) 위주.
-   - 구간의 마무리나 긴 보컬 음표에만 아주 가끔 짧은 홀드(`1h[4:1]`)를 2~4회 정도만 배치.
-   - 슬라이드/브레이크/복잡한 동시치기는 사용하지 않고 초보자 친화적으로 작성.
+        min_gap = 1 if (in_highlight or step_energy[step] > 0.78) and (idx % 5 == 0) else 2
+        if step - last_step < min_gap:
+            continue
 
-2. `inote_3` — Advanced (레벨 7):
-   - `{{4}}`와 `{{8}}` 분할을 조화롭게 사용.
-   - 정박/8분음표 리듬에 맞춰 기본 홀드(`1h[4:1]`, `3h[8:2]`)와 기본 슬라이드(`1-5[4:1]`, `2^5[4:1]`, `1>5[4:1]`)를 적극 도입.
-   - 마디의 강박이나 하이라이트 진입 시 간단한 2버튼 동시치기(`1/5`, `2/6`)와 포인트 브레이크(`1b`) 소수 배치.
+        energy = step_energy[step]
 
-3. `inote_4` — Expert (레벨 9):
-   - `{{8}}`과 `{{16}}` 분할을 넘나드는 복합 리듬(싱코페이션, 16분음표 3~5연타 계단/트릴) 구현.
-   - 다채로운 슬라이드 궤도(`-`, `^`, `>`, `<`, `v`, `p`, `q`)와 슬라이드+탭 동시치기(`1-5[8:2]/3`)를 리드미컬하게 배치.
-   - 하이라이트 구간({highlight_str})과 변곡점({inflection_str})에는 익스(`x`), 브레이크(`b`), 익스홀드(`2xh[8:2]`)를 배치하여 타격감 극대화.
+        # 1) Sustained long vocal/synth pad -> Touch Hold paired with light outer tap/hold
+        if (at_sustained or at_inflection) and (step - last_touch_step >= 32):
+            opp = _opposite_button(btn)
+            slot_notes[step] = f"Ch[4:1]/{opp}" if idx % 2 == 0 else f"B{btn}h[8:2]/{opp}"
+            last_touch_step = step
+            btn = _step_ring_button(btn, direction)
+        # 2) Varied Slide synced to bass/string/beat transition + opposite-side tap/touch interplay
+        elif (at_slide_anchor or (step > 0 and step % 16 == 0)) and (step - last_slide_step >= 12):
+            slide_tok, next_btn = _compose_varied_slide(
+                btn, slide_variant, "[8:2]", allow_advanced_shapes=True, allow_star_split=False
+            )
+            opp = _opposite_button(btn)
+            if in_highlight and (step - last_touch_step >= 24) and slide_variant % 3 == 0:
+                # Trace slide on one side while hitting Touch on opposite side
+                opposite_touch = f"D{opp}" if slide_variant % 2 == 0 else "C"
+                slot_notes[step] = f"{slide_tok}/{opposite_touch}"
+                last_touch_step = step
+            elif in_highlight:
+                slot_notes[step] = f"{slide_tok}/{opp}"
+            else:
+                slot_notes[step] = slide_tok
+            slide_variant += 1
+            last_slide_step = step
+            btn = next_btn
+        # 3) Ear-catching vocal/snare hook -> single purposeful Touch Note (never spammed!)
+        elif at_hook and (step - last_touch_step >= 20):
+            touch_tok = exp_touches[touch_variant % len(exp_touches)]
+            slot_notes[step] = f"{touch_tok}/{btn}"
+            touch_variant += 1
+            last_touch_step = step
+            btn = _step_ring_button(btn, direction)
+        # 4) Outer Hold on moderate gaps
+        elif idx % 10 == 0:
+            slot_notes[step] = f"{btn}xh[8:2]" if in_highlight else f"{btn}h[8:2]"
+            btn = _step_ring_button(btn, direction)
+        # 5) Break / EX Each on strong downbeats
+        elif energy >= 0.82 and (step % 4 == 0):
+            partner = _step_ring_button(btn, 3 if idx % 2 == 0 else 4)
+            slot_notes[step] = f"{btn}b/{partner}x" if in_highlight else f"{btn}x/{partner}"
+            btn = _step_ring_button(btn, direction)
+        else:
+            slot_notes[step] = f"{btn}x" if (in_highlight and idx % 4 == 0) else str(btn)
+            if idx % 8 == 0:
+                direction *= -1
+            btn = _step_ring_button(btn, direction)
 
-4. `inote_5` — Master (레벨 13):
-   - `{{16}}` 및 하이라이트 24분/16분 고밀도 스트림(회전 난타, 교차 동시치기, 트릴) 배치.
-   - 화려하고 입체적인 슬라이드 조합(`V`, `pp`, `qq`, `s`, `z`, `w`, 연속 슬라이드 `1-4-7[4:2]`, 분기 슬라이드 `1-5[8:2]*-3[8:2]`, 대칭 동시 슬라이드 `1-5[8:2]/2-6[8:2]`)을 음악의 신스/보컬 멜로디에 맞춰 촘촘히 구성.
-   - 변곡점과 하이라이트에 브레이크+익스(`1bx`, `1b/5b`), 3버튼 동시치기(`1/3/5`), 중앙 터치(`C`, `B1`, `E5`)를 입체적으로 배치.
+        last_step = step
 
-[출력 형식]
-반드시 아래 4개 문자열 키를 가진 JSON 객체로만 응답하세요:
-- `inote_2`: `({bpm:.2f}){{4}}...E`
-- `inote_3`: `({bpm:.2f}){{8}}...E`
-- `inote_4`: `({bpm:.2f}){{16}}...E`
-- `inote_5`: `({bpm:.2f}){{16}}...E`
-""".strip()
+    return _build_simai_body(bpm, division, total_steps, slot_notes)
 
 
-def _clean_simai_chart(raw_chart: str, bpm: float, default_div: int) -> str:
-    """Ensure a single Simai chart string starts with (BPM) and ends with E."""
-    cleaned = raw_chart.strip()
-    # Strip accidental markdown fences or &inote_X= prefixes
-    cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
-    cleaned = re.sub(r"^&inote_\d+\s*=\s*", "", cleaned).strip()
-
-    if not cleaned.startswith("("):
-        cleaned = f"({bpm:.2f}){{{default_div}}}\n{cleaned}"
-    if not cleaned.rstrip().endswith("E"):
-        cleaned = f"{cleaned.rstrip()}\nE"
-    return cleaned
-
-
-def generate_charts_with_gemini(
-    audio_bytes: bytes,
-    title: str,
-    artist: str,
-    analysis: Dict[str, Any],
-) -> Dict[str, str]:
-    """Upload track.mp3 to Gemini Files API and generate 4 rich Simai charts."""
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError(
-            "GEMINI_API_KEY 환경 변수가 설정되지 않았습니다. "
-            "Secrets 패널 또는 환경 변수에 GEMINI_API_KEY를 설정한 뒤 다시 시도해주세요."
-        )
-
-    client = genai.Client(api_key=api_key)
+def generate_master_chart(analysis: Dict[str, Any]) -> str:
+    """
+    Master (Level 13):
+    - Dense 16th-note phrasing, EX/Break accents, and rich interlocking Tap-Hold-Slide-Touch patterns.
+    - Touch notes strictly anchored to vocal/snare hooks & pre-highlight transitions (>= 16-step gap).
+    - Touch Holds strictly placed on sustained vocal/synth long notes & inflection climaxes.
+    - Varied Slide curves & star-note splits (*) synced to bass/string/phrase anchors.
+    """
     bpm = float(analysis["bpm"])
-    prompt = build_gemini_chart_prompt(title, artist, analysis)
+    first_beat = float(analysis["first_beat_time"])
+    duration = float(analysis["duration"])
+    beat_times = np.asarray(analysis["beat_times"], dtype=float)
+    onset_times = np.asarray(analysis["onset_times"], dtype=float)
+    onset_strengths = np.asarray(analysis["onset_strengths"], dtype=float)
+    highlights = analysis.get("highlight_windows", [])
+    inflections = analysis.get("inflection_times", [])
+    hooks = analysis.get("hook_accent_times", [])
+    sustained = analysis.get("sustained_times", [])
+    slide_anchors = analysis.get("slide_anchor_times", [])
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
-        tmp_file.write(audio_bytes)
-        tmp_path = tmp_file.name
+    division = 16
+    total_steps = max(16, _time_to_step(duration, first_beat, bpm, division))
 
-    uploaded_file = None
-    try:
-        uploaded_file = client.files.upload(
-            file=tmp_path,
-            config=types.UploadFileConfig(
-                mime_type="audio/mpeg",
-                display_name=sanitize_filename(title),
-            ),
-        )
+    step_energy: Dict[int, float] = {}
+    for t in beat_times:
+        if t < first_beat - 0.05:
+            continue
+        s = _time_to_step(float(t), first_beat, bpm, division)
+        if 0 <= s <= total_steps:
+            step_energy[s] = max(step_energy.get(s, 0.0), 0.85)
+            if s + 2 <= total_steps:
+                step_energy[s + 2] = max(step_energy.get(s + 2, 0.0), 0.55)
 
-        # Wait until Gemini Files API finishes processing the audio file
-        deadline = time.time() + 120
-        while uploaded_file.state and uploaded_file.state.name == "PROCESSING":
-            if time.time() > deadline:
-                raise TimeoutError("Gemini Files API 오디오 처리 시간이 초과되었습니다.")
-            time.sleep(2.0)
-            uploaded_file = client.files.get(name=uploaded_file.name)
+    for t, strength in zip(onset_times, onset_strengths):
+        if t < first_beat - 0.05 or strength < 0.14:
+            continue
+        s = _time_to_step(float(t), first_beat, bpm, division)
+        if 0 <= s <= total_steps:
+            step_energy[s] = max(step_energy.get(s, 0.0), float(strength))
 
-        if uploaded_file.state and uploaded_file.state.name == "FAILED":
-            raise RuntimeError("Gemini Files API에서 오디오 파일 처리에 실패했습니다.")
+    sorted_steps = sorted(step_energy.keys())
+    slot_notes: Dict[int, str] = {}
+    mas_touches = ["C", "D2", "E5", "B1", "Cf", "D7", "E3"]
+    last_step = -2
+    last_touch_step = -20  # Keep Touch intentional & musical rather than beat-spamming
+    last_slide_step = -10
+    slide_variant = 0
+    touch_variant = 0
+    btn = 1
+    direction = 1
 
-        response_schema = types.Schema(
-            type=types.Type.OBJECT,
-            properties={
-                "inote_2": types.Schema(type=types.Type.STRING),
-                "inote_3": types.Schema(type=types.Type.STRING),
-                "inote_4": types.Schema(type=types.Type.STRING),
-                "inote_5": types.Schema(type=types.Type.STRING),
-            },
-            required=["inote_2", "inote_3", "inote_4", "inote_5"],
-        )
+    for idx, step in enumerate(sorted_steps):
+        if step - last_step < 1:
+            continue
 
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[uploaded_file, prompt],
-            config=types.GenerateContentConfig(
-                system_instruction=SIMAI_SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                response_schema=response_schema,
-            ),
-        )
+        t_sec = _step_to_time(step, first_beat, bpm, division)
+        in_highlight = _is_in_highlight(t_sec, highlights)
+        at_inflection = _is_near_any(t_sec, inflections, 0.35)
+        at_hook = _is_near_any(t_sec, hooks, 0.12)
+        at_sustained = _is_near_any(t_sec, sustained, 0.20)
+        at_slide_anchor = _is_near_any(t_sec, slide_anchors, 0.16)
+        energy = step_energy[step]
 
-        raw_text = (response.text or "").strip()
-        if not raw_text:
-            raise RuntimeError("Gemini API가 빈 응답을 반환했습니다.")
+        # 1) Inflection / sustained climax -> Touch Hold + outer Break/Slide interlock
+        if (at_inflection or at_sustained) and (step - last_touch_step >= 28):
+            if at_inflection:
+                opp = _opposite_button(btn)
+                slot_notes[step] = f"Chf[8:2]/{btn}bx/{opp}bx"
+            else:
+                slide_tok, next_btn = _compose_varied_slide(
+                    btn, slide_variant, "[8:2]", allow_advanced_shapes=True, allow_star_split=False
+                )
+                slot_notes[step] = f"Ch[4:1]/{slide_tok}"
+                slide_variant += 1
+                last_slide_step = step
+                btn = next_btn
+            last_touch_step = step
+        # 2) Diverse Slide + Star-note branching synced to bass/string/beat transitions
+        elif (at_slide_anchor or (step > 0 and step % 12 == 0)) and (step - last_slide_step >= 8):
+            slide_tok, next_btn = _compose_varied_slide(
+                btn,
+                slide_variant,
+                "[8:2]",
+                allow_advanced_shapes=True,
+                allow_star_split=True,
+            )
+            opp = _opposite_button(btn)
+            if (at_hook or in_highlight) and (step - last_touch_step >= 20) and slide_variant % 3 == 0:
+                # Organic 3D combo: trace slide while tapping opposite Touch sensor
+                slot_notes[step] = f"{slide_tok}/D{opp}"
+                last_touch_step = step
+            elif "*" not in slide_tok and idx % 2 == 0:
+                slot_notes[step] = f"{slide_tok}/{opp}x"
+            else:
+                slot_notes[step] = slide_tok
+            slide_variant += 1
+            last_slide_step = step
+            btn = next_btn
+        # 3) High-salience vocal/snare hook -> crisp Touch + outer tap accent
+        elif at_hook and (step - last_touch_step >= 18):
+            t_tok = mas_touches[touch_variant % len(mas_touches)]
+            opp = _opposite_button(btn)
+            slot_notes[step] = f"{t_tok}/{btn}x/{opp}" if in_highlight else f"{t_tok}/{btn}"
+            touch_variant += 1
+            last_touch_step = step
+            btn = _step_ring_button(btn, direction)
+        # 4) Break + EX peak hits
+        elif energy >= 0.90 and (step % 8 == 0):
+            opp = _opposite_button(btn)
+            slot_notes[step] = f"{btn}bx/{opp}bx"
+            btn = _step_ring_button(btn, 2 * direction)
+        # 5) Outer EX Holds
+        elif idx % 9 == 0:
+            slot_notes[step] = f"{btn}xh[16:4]"
+            btn = _step_ring_button(btn, direction)
+        # 6) High-density Each chords & rotational streams
+        elif energy >= 0.68:
+            p1 = _step_ring_button(btn, 3)
+            p2 = _step_ring_button(btn, 5)
+            slot_notes[step] = f"{btn}/{p1}/{p2}" if in_highlight else f"{btn}/{p1}"
+            if idx % 7 == 0:
+                direction *= -1
+            btn = _step_ring_button(btn, direction)
+        else:
+            slot_notes[step] = f"{btn}x" if idx % 4 == 0 else str(btn)
+            if idx % 12 == 0:
+                direction *= -1
+            btn = _step_ring_button(btn, direction)
 
-        parsed = json.loads(raw_text)
-        return {
-            "inote_2": _clean_simai_chart(str(parsed.get("inote_2", "")), bpm, 4),
-            "inote_3": _clean_simai_chart(str(parsed.get("inote_3", "")), bpm, 8),
-            "inote_4": _clean_simai_chart(str(parsed.get("inote_4", "")), bpm, 16),
-            "inote_5": _clean_simai_chart(str(parsed.get("inote_5", "")), bpm, 16),
-        }
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        if uploaded_file is not None and getattr(uploaded_file, "name", None):
-            try:
-                client.files.delete(name=uploaded_file.name)
-            except Exception:
-                pass
+        last_step = step
+
+    return _build_simai_body(bpm, division, total_steps, slot_notes)
+
+
+TOUCH_TOKEN_RE = re.compile(r"(?<![a-zA-Z0-9])(C[12]?|[ABDE][1-8])")
+TOUCH_HOLD_RE = re.compile(r"(C[12]?|[ABDE][1-8])(?:f?h|hf)\[")
+SLIDE_OP_RE = re.compile(r"[-^><vVpqszw*]")
 
 
 def count_simai_features(chart_body: str) -> Dict[str, int]:
-    """Inspect generated Simai body and count Tap, Hold, Slide, Break, EX, and Each events."""
     body_no_meta = re.sub(r"\([^)]+\)|\{[^}]+\}", "", chart_body)
     tokens = [tok.strip() for tok in body_no_meta.split(",") if tok.strip() and tok.strip() != "E"]
 
@@ -378,19 +714,24 @@ def count_simai_features(chart_body: str) -> Dict[str, int]:
         "slides": 0,
         "breaks": 0,
         "ex": 0,
+        "touches": 0,
+        "touch_holds": 0,
         "each": 0,
     }
-    slide_pattern = re.compile(r"[-^><vVpqszw*]")
 
     for tok in tokens:
         if "h" in tok:
             counts["holds"] += 1
-        if slide_pattern.search(tok):
+        if SLIDE_OP_RE.search(tok):
             counts["slides"] += 1
         if "b" in tok:
             counts["breaks"] += 1
         if "x" in tok:
             counts["ex"] += 1
+        if TOUCH_TOKEN_RE.search(tok):
+            counts["touches"] += 1
+        if TOUCH_HOLD_RE.search(tok):
+            counts["touch_holds"] += 1
         if "/" in tok:
             counts["each"] += 1
 
@@ -401,11 +742,17 @@ def build_maidata(
     title: str,
     artist: str,
     analysis: Dict[str, Any],
-    charts: Dict[str, str],
 ) -> Tuple[str, Dict[str, Dict[str, int]]]:
-    """Assemble a complete Simai-compatible `maidata.txt` file."""
+    """Generate all 4 difficulties algorithmically and assemble `maidata.txt`."""
     bpm = float(analysis["bpm"])
     offset = float(analysis["first_beat_time"])
+
+    charts = {
+        "inote_2": generate_basic_chart(analysis),
+        "inote_3": generate_advanced_chart(analysis),
+        "inote_4": generate_expert_chart(analysis),
+        "inote_5": generate_master_chart(analysis),
+    }
 
     maidata_lines = [
         f"&title={title.strip()}",
@@ -414,16 +761,16 @@ def build_maidata(
         f"&bpm={bpm:.2f}",
         f"&offset={offset:.3f}",
         f"&first={offset:.3f}",
-        "&des_2=Gemini + librosa",
+        "&des_2=librosa-auto",
         "&lv_2=4",
         f"&inote_2={charts['inote_2']}",
-        "&des_3=Gemini + librosa",
+        "&des_3=librosa-auto",
         "&lv_3=7",
         f"&inote_3={charts['inote_3']}",
-        "&des_4=Gemini + librosa",
+        "&des_4=librosa-auto",
         "&lv_4=9",
         f"&inote_4={charts['inote_4']}",
-        "&des_5=Gemini + librosa",
+        "&des_5=librosa-auto",
         "&lv_5=13",
         f"&inote_5={charts['inote_5']}",
         "",
@@ -459,10 +806,10 @@ def sanitize_filename(name: str) -> str:
 # Streamlit User Interface
 # ---------------------------------------------------------------------------
 def main() -> None:
-    st.title("maimai 커스텀 채보 자동 생성기 (Gemini + librosa)")
+    st.title("maimai 커스텀 채보 자동 생성기 (librosa)")
     st.caption(
-        "`librosa`로 BPM·첫 박자 오프셋·하이라이트·변곡점을 분석하고, "
-        "Gemini Files API로 홀드·슬라이드·브레이크·익스·동시치기가 반영된 `maidata.txt` 패키지를 생성합니다."
+        "`librosa`로 보컬/스네어 훅·지속음·마디 전환점을 추출하여 "
+        "터치 난사 없는 절제된 터치/터치 홀드와 다채로운 슬라이드(`^`, `v`, `<`, `>`, `s`, `z`, `p`, `q`, `*`) 채보를 생성합니다."
     )
 
     col_left, col_right = st.columns([1, 1], gap="large")
@@ -472,7 +819,7 @@ def main() -> None:
         track_file = st.file_uploader(
             "음악 파일 업로드 (track.mp3)",
             type=["mp3"],
-            help="Gemini 오디오 분석 및 ZIP 패키징에 사용할 MP3 음원을 업로드하세요.",
+            help="오디오 분석 및 ZIP 패키징에 사용할 MP3 음원을 업로드하세요.",
         )
         bg_file = st.file_uploader(
             "배경 이미지 업로드 (bg.png)",
@@ -484,22 +831,22 @@ def main() -> None:
             st.image(bg_file, caption="업로드된 bg.png 미리보기", use_container_width=True)
 
     with col_right:
-        st.subheader("2. 곡 메타데이터 및 난이도 설계")
+        st.subheader("2. 곡 메타데이터 및 채보 규칙")
         title = st.text_input("곡 제목 (Title)", placeholder="예: Midnight Groove")
         artist = st.text_input("아티스트명 (Artist)", placeholder="예: Studio Beat")
 
         st.markdown("---")
-        st.subheader("난이도별 패턴 차별화 규칙")
+        st.subheader("난이도별 조화로운 노트 배치")
         st.markdown(
-            "- **Basic (Lv.4)**: 단순 Tap 위주, 아주 가끔 짧은 Hold (`1h[4:1]`) 사용\n"
-            "- **Advanced (Lv.7)**: 기본 Hold와 기본 Slide (`-`, `^`, `>`), 간단한 Each(`1/5`) 도입\n"
-            "- **Expert (Lv.9)**: 16비트 복합 리듬과 다채로운 Slide (`v`, `p`, `q`), Break(`b`), EX(`x`) 활용\n"
-            "- **Master (Lv.13)**: 고밀도 스트림, 입체 Slide (`V`, `pp`, `qq`, `s`, `z`, `w`, `*`), `bx`/Touch(`C`) 조합"
+            "- **Basic (Lv.4)**: 단순 Tap + 가끔 짧은 Hold, 큰 전환점에만 0~1회 `C` 터치\n"
+            "- **Advanced (Lv.7)**: 기본 Tap/Hold 중심, 주요 마디 전환점에만 최소한의 Slide·Touch 배치\n"
+            "- **Expert (Lv.9)**: 16비트 리듬 + 다양한 곡선/루프 Slide, 보컬·스네어 훅에만 절제된 Touch & 지속음 Touch Hold\n"
+            "- **Master (Lv.13)**: 입체 스타 분기(`*`) Slide + 반대편 Touch/Tap 연계, 지속음 Touch Hold & Break/EX 복합 패턴"
         )
 
     st.markdown("---")
     generate_clicked = st.button(
-        "오디오 분석 및 Gemini 채보 패키지(.zip) 생성",
+        "오디오 분석 및 채보 패키지(.zip) 생성",
         type="primary",
         use_container_width=True,
     )
@@ -524,31 +871,29 @@ def main() -> None:
         bg_bytes = bg_file.getvalue()
 
         try:
-            with st.spinner("1/2 librosa로 BPM, 첫 박자 오프셋, 하이라이트 구간을 추출 중입니다..."):
+            with st.spinner("librosa로 BPM, 오프셋, 보컬/스네어 훅, 지속음, 슬라이드 전환점을 분석 중입니다..."):
                 analysis = analyze_audio(track_bytes)
-
-            with st.spinner("2/2 Gemini Files API로 음원을 분석하고 4개 난이도 심화 채보를 생성 중입니다..."):
-                charts = generate_charts_with_gemini(track_bytes, title, artist, analysis)
-                maidata_text, diff_stats = build_maidata(title, artist, analysis, charts)
+                maidata_text, diff_stats = build_maidata(title, artist, analysis)
                 zip_bytes = create_chart_zip(maidata_text, bg_bytes, track_bytes)
         except Exception as exc:
-            st.error(f"채보 생성 중 오류가 발생했습니다: {exc}")
+            st.error(f"오디오 분석 또는 채보 생성 중 오류가 발생했습니다: {exc}")
             return
 
-        st.success("오디오 분석, Gemini 심화 채보 생성 및 ZIP 패키징이 완료되었습니다!")
+        st.success("오디오 분석 및 전문 채보 ZIP 패키징이 완료되었습니다!")
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("추출된 BPM", f"{analysis['bpm']:.2f}")
         m2.metric("첫 박자 오프셋", f"{analysis['first_beat_time']:.3f} s")
-        m3.metric("하이라이트 구간 수", f"{len(analysis['highlight_windows'])}")
-        m4.metric("박자 변곡점 수", f"{len(analysis['inflection_times'])}")
+        m3.metric("보컬/스네어 훅", f"{len(analysis['hook_accent_times'])}")
+        m4.metric("지속음 구간", f"{len(analysis['sustained_times'])}")
 
-        st.subheader("난이도별 노트 다양성 통계")
+        st.subheader("난이도별 노트 · 슬라이드 · 터치 비율 통계")
         stat_cols = st.columns(4)
         for col, (label, s) in zip(stat_cols, diff_stats.items()):
             with col:
                 st.metric(label, f"{s['total_beats']} 배치")
                 st.caption(
+                    f"Touch {s['touches']} (Hold {s['touch_holds']}) · "
                     f"Hold {s['holds']} · Slide {s['slides']} · "
                     f"Break {s['breaks']} · EX {s['ex']} · Each {s['each']}"
                 )

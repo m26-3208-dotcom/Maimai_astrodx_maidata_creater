@@ -8,11 +8,15 @@ export interface AudioAnalysis {
   waveformPeaks: number[];
   highlightWindows: Array<[number, number]>;
   inflectionTimes: number[];
+  hookAccentTimes: number[];
+  sustainedTimes: number[];
+  slideAnchorTimes: number[];
 }
 
 /**
  * Pure Web Audio API DSP analyzer extracting BPM, first beat offset,
- * onset timestamps, highlight windows, and rhythm/energy inflection points.
+ * sparse vocal/snare hooks (>=3.2s spacing), sustained long-note moments,
+ * highlight windows, inflections, and slide anchors.
  */
 export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioAnalysis> {
   const AudioCtx =
@@ -53,6 +57,7 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
     const frameSize = hopSize * 2;
     const numFrames = Math.max(1, Math.floor((length - frameSize) / hopSize));
     const onsetEnv = new Float32Array(numFrames);
+    const highRatioEnv = new Float32Array(numFrames);
     const rmsEnv = new Float32Array(numFrames);
 
     let prevEnergy = 0;
@@ -72,6 +77,7 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
       }
 
       rmsEnv[f] = Math.sqrt(energy / frameSize);
+      highRatioEnv[f] = energy > 1e-8 ? highBand / energy : 0;
       const logEnergy = Math.log1p(100 * (energy / frameSize));
       const logHigh = Math.log1p(100 * (highBand / frameSize));
       onsetEnv[f] =
@@ -134,6 +140,7 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
     }
 
     const onsetTimes: number[] = [];
+    const onsetFrameIndices: number[] = [];
     const rawStrengths: number[] = [];
     const windowRadius = 3;
     const minWaitFrames = Math.max(2, Math.round(0.055 * frameRate));
@@ -161,6 +168,7 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
       if (!isLocalMax) continue;
       if (current > (localSum / (windowRadius * 2 + 1)) * 1.25) {
         onsetTimes.push(f / frameRate);
+        onsetFrameIndices.push(f);
         rawStrengths.push(current);
         lastOnsetFrame = f;
       }
@@ -168,17 +176,42 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
 
     const maxStrength = rawStrengths.reduce((m, v) => Math.max(m, v), 1e-6);
     const onsetStrengths = rawStrengths.map((v) => Math.min(1, v / maxStrength));
+
+    let maxRms = 1e-6;
+    for (let i = 0; i < numFrames; i++) {
+      if (rmsEnv[i] > maxRms) maxRms = rmsEnv[i];
+    }
+
+    // 1) Sparse high-salience vocal/snare hook points (min 3.2s gap -> no Touch spam)
+    const sortedHigh = [...highRatioEnv].sort((a, b) => a - b);
+    const highThresh = sortedHigh.length > 0 ? sortedHigh[Math.floor(sortedHigh.length * 0.72)] : 0.3;
+    const hookAccentTimes: number[] = [];
+    onsetTimes.forEach((t, idx) => {
+      const f = onsetFrameIndices[idx];
+      if ((onsetStrengths[idx] ?? 0) >= 0.62 && highRatioEnv[f] >= highThresh) {
+        if (hookAccentTimes.length === 0 || t - hookAccentTimes[hookAccentTimes.length - 1] >= 3.2) {
+          hookAccentTimes.push(t);
+        }
+      }
+    });
+
+    // 2) Sustained vocal/synth long-note moments (>= 0.75s calm RMS after onset)
+    const sustainedTimes: number[] = [];
+    onsetTimes.forEach((t, idx) => {
+      const nextT = idx + 1 < onsetTimes.length ? onsetTimes[idx + 1] : duration;
+      const f = onsetFrameIndices[idx];
+      if (nextT - t >= 0.75 && rmsEnv[f] / maxRms >= 0.3) {
+        if (sustainedTimes.length === 0 || t - sustainedTimes[sustainedTimes.length - 1] >= 4.0) {
+          sustainedTimes.push(t);
+        }
+      }
+    });
+
     if (onsetTimes.length === 0) {
       beatTimes.forEach((bt) => {
         onsetTimes.push(bt);
         onsetStrengths.push(1.0);
       });
-    }
-
-    // 8-second segment energy & inflection analysis (mirrors app.py)
-    let maxRms = 1e-6;
-    for (let i = 0; i < numFrames; i++) {
-      if (rmsEnv[i] > maxRms) maxRms = rmsEnv[i];
     }
 
     const windowSec = 8;
@@ -218,6 +251,12 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
       }
     }
 
+    const slideAnchorTimes: number[] = [];
+    beatTimes.forEach((bt, idx) => {
+      if (idx % 8 === 0) slideAnchorTimes.push(bt);
+    });
+    sustainedTimes.forEach((st) => slideAnchorTimes.push(st));
+
     firstBeatTime = Math.round(firstBeatTime * 1000) / 1000;
 
     return {
@@ -230,6 +269,9 @@ export async function analyzeAudioFile(arrayBuffer: ArrayBuffer): Promise<AudioA
       waveformPeaks,
       highlightWindows,
       inflectionTimes,
+      hookAccentTimes,
+      sustainedTimes,
+      slideAnchorTimes,
     };
   } finally {
     await ctx.close();
@@ -253,7 +295,6 @@ export function createDemoTrackWav(bpm = 128, durationSec = 16): ArrayBuffer {
       const beatPhase = rel - beatIndex * beatSec;
       const eighthPhase = rel - Math.floor(rel / (beatSec / 2)) * (beatSec / 2);
 
-      // Build intensity during highlight window (8s..14s)
       const isHighlight = t >= 8.0 && t <= 14.0;
       const kickGain = isHighlight ? 0.72 : 0.56;
 
